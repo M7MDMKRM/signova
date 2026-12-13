@@ -1,4 +1,4 @@
-"""Tkinter Desktop GUI for Signova Arabic Sign Language AI + 478-Point Face Mesh."""
+"""CustomTkinter Desktop GUI for Signova — Unified Arabic one-handed alphabet."""
 
 from __future__ import annotations
 
@@ -6,11 +6,11 @@ import queue
 import threading
 import time
 import tkinter as tk
-from tkinter import ttk
 
+import customtkinter as ctk
 import cv2
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image
 
 from signova_hog import (
     MODEL_DISPLAY_NAME,
@@ -29,6 +29,19 @@ from signova_model import (
     extract_features,
 )
 from signova_tts import EGYPTIAN_VOICES, EgyptianTTS
+from ui_icons import render_icon
+
+# ---------------------------------------------------------------------------
+# Strict Design System Tokens
+# ---------------------------------------------------------------------------
+BG_BASE = "#F4F1ED"
+BG_CARD = "#FFFFFF"
+BORDER_CARD = "#E4DED6"
+SURFACE_SUBTLE = "#EFECE6"
+TEXT_PRIMARY = "#1A1A1A"
+TEXT_SECONDARY = "#6B6560"
+ACCENT_RED = "#C62828"
+ACCENT_RED_HOVER = "#A81F1F"
 
 HAND_CONNECTIONS = (
     (0, 1), (1, 2), (2, 3), (3, 4),
@@ -37,8 +50,12 @@ HAND_CONNECTIONS = (
     (9, 13), (13, 14), (14, 15), (15, 16),
     (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
 )
-
 POSE_CONNECTIONS = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16))
+
+
+def _spaced(text: str) -> str:
+    """Format uppercase section label with thin-space letter spacing."""
+    return "\u2009".join(text.upper())
 
 
 def draw_landmarks(
@@ -50,56 +67,56 @@ def draw_landmarks(
 ) -> None:
     h, w = frame_bgr.shape[:2]
 
-    # 1. Face Mesh (478 landmarks: 468 mesh + 10 iris)
     if show_face and raw["face"]:
-        face = raw["face"]
-        for i, pt in enumerate(face):
+        for pt in raw["face"]:
             x, y = int(pt[0] * w), int(pt[1] * h)
             if 0 <= x < w and 0 <= y < h:
-                # Highlight iris landmarks (468..477) in cyan, mesh (0..467) in green
-                color = (255, 220, 0) if i >= 468 else (80, 235, 130)
-                radius = 2 if i >= 468 else 1
-                cv2.circle(frame_bgr, (x, y), radius, color, -1, lineType=cv2.LINE_AA)
+                cv2.circle(frame_bgr, (x, y), 1, (235, 235, 235), -1, lineType=cv2.LINE_AA)
 
-    # 2. Upper-body Pose
     if show_pose and raw["pose"]:
         pose = raw["pose"]
         for a, b in POSE_CONNECTIONS:
             pa, pb = pose[a], pose[b]
-            xa, ya = int(pa[0] * w), int(pa[1] * h)
-            xb, yb = int(pb[0] * w), int(pb[1] * h)
-            cv2.line(frame_bgr, (xa, ya), (xb, yb), (255, 165, 60), 2, cv2.LINE_AA)
+            cv2.line(
+                frame_bgr,
+                (int(pa[0] * w), int(pa[1] * h)),
+                (int(pb[0] * w), int(pb[1] * h)),
+                (210, 210, 210),
+                2,
+                cv2.LINE_AA,
+            )
         for idx in POSE_IDX:
-            px, py = int(pose[idx][0] * w), int(pose[idx][1] * h)
-            cv2.circle(frame_bgr, (px, py), 4, (255, 140, 0), -1, lineType=cv2.LINE_AA)
+            cv2.circle(
+                frame_bgr,
+                (int(pose[idx][0] * w), int(pose[idx][1] * h)),
+                3,
+                (255, 255, 255),
+                -1,
+                lineType=cv2.LINE_AA,
+            )
 
-    # 3. Hands (21 landmarks per hand)
     if show_hands and raw["hands"]:
         for hand in raw["hands"]:
-            lms = hand["lms"]
-            is_left = hand["label"] == "Left"
-            line_col = (90, 170, 255) if is_left else (255, 110, 190)
-            dot_col = (40, 210, 255) if is_left else (255, 80, 160)
-            pts = [(int(p[0] * w), int(p[1] * h)) for p in lms]
+            pts = [(int(p[0] * w), int(p[1] * h)) for p in hand["lms"]]
             for a, b in HAND_CONNECTIONS:
-                cv2.line(frame_bgr, pts[a], pts[b], line_col, 2, cv2.LINE_AA)
+                cv2.line(frame_bgr, pts[a], pts[b], (245, 245, 245), 2, cv2.LINE_AA)
             for px, py in pts:
-                cv2.circle(frame_bgr, (px, py), 3, dot_col, -1, lineType=cv2.LINE_AA)
+                cv2.circle(frame_bgr, (px, py), 3, (40, 40, 198), -1, lineType=cv2.LINE_AA)
 
 
 class SignovaApp:
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: ctk.CTk, auto_start: bool = True):
         self.root = root
         self.root.title(f"Signova — {MODEL_DISPLAY_NAME}")
-        self.root.geometry("1180x740")
-        self.root.minsize(980, 640)
-        self.root.configure(bg="#111827")
+        self.root.geometry("1220x740")
+        self.root.minsize(1040, 700)
+        self.root.configure(fg_color=BG_BASE)
 
         self._running = False
         self._stop_event = threading.Event()
         self._worker: threading.Thread | None = None
         self._ui_queue: queue.Queue = queue.Queue(maxsize=4)
-        self._photo_ref: ImageTk.PhotoImage | None = None
+        self._video_ctk_img: ctk.CTkImage | None = None
 
         self.show_face = tk.BooleanVar(value=True)
         self.show_hands = tk.BooleanVar(value=True)
@@ -107,7 +124,7 @@ class SignovaApp:
         self.mirror_cam = tk.BooleanVar(value=True)
         self.voice_enabled = tk.BooleanVar(value=True)
         self.voice_choice = tk.StringVar(value="Salma (ar-EG)")
-        self.camera_idx = tk.IntVar(value=0)
+        self.camera_idx = tk.StringVar(value="0")
         self.recog_mode = tk.StringVar(value="Static Letters & Numbers")
         self.calib_sign_choice = tk.StringVar(value="31: ا (alif)")
 
@@ -122,321 +139,467 @@ class SignovaApp:
 
         self.transcript_words: list[str] = []
 
+        self._init_fonts_and_icons()
         self._build_ui()
         self._load_models()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(30, self._poll_ui_queue)
-        self.start_camera()
+        if auto_start:
+            self.start_camera()
+
+    def _init_fonts_and_icons(self) -> None:
+        # Three font sizes only: 10px section, 12px body, 72px committed letter
+        self.font_section = ctk.CTkFont(family="Segoe UI", size=10, weight="bold")
+        self.font_body = ctk.CTkFont(family="Segoe UI", size=12)
+        self.font_body_bold = ctk.CTkFont(family="Segoe UI", size=12, weight="bold")
+        self.font_letter = ctk.CTkFont(family="Segoe UI", size=72, weight="bold")
+
+        self.icons = {
+            "video": render_icon("video", "#FFFFFF", 18),
+            "video_off": render_icon("video-off", ACCENT_RED, 18),
+            "face": render_icon("face", TEXT_SECONDARY, 18),
+            "hand": render_icon("hand", TEXT_SECONDARY, 18),
+            "hand_empty": render_icon("hand", TEXT_SECONDARY, 24),
+            "pose": render_icon("pose", TEXT_SECONDARY, 18),
+            "mirror": render_icon("mirror", TEXT_SECONDARY, 18),
+            "volume": render_icon("volume", TEXT_SECONDARY, 18),
+            "volume_btn": render_icon("volume", TEXT_PRIMARY, 18),
+            "trash": render_icon("trash", TEXT_PRIMARY, 18),
+            "record": render_icon("record", ACCENT_RED, 18),
+            "database": render_icon("database", TEXT_PRIMARY, 18),
+        }
 
     def _build_ui(self) -> None:
-        style = ttk.Style()
-        style.theme_use("clam")
-        style.configure("TFrame", background="#111827")
-        style.configure("Card.TFrame", background="#1f2937")
-        style.configure(
-            "TLabel", background="#111827", foreground="#f3f4f6", font=("Segoe UI", 10)
+        self.root.grid_rowconfigure(1, weight=1)
+        self.root.grid_columnconfigure(0, weight=1)
+
+        # 1. Top slim status strip (no duplicated title)
+        status_strip = ctk.CTkFrame(self.root, fg_color="transparent", height=32)
+        status_strip.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 0))
+        status_strip.grid_columnconfigure(1, weight=1)
+
+        self.model_chip = ctk.CTkFrame(
+            status_strip,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=999,
         )
-        style.configure(
-            "Card.TLabel",
-            background="#1f2937",
-            foreground="#f3f4f6",
-            font=("Segoe UI", 10),
+        self.model_chip.grid(row=0, column=0, sticky="w")
+        self.model_chip_lbl = ctk.CTkLabel(
+            self.model_chip,
+            text="Loading model...",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
         )
-        style.configure(
-            "Header.TLabel",
-            background="#111827",
-            foreground="#38bdf8",
-            font=("Segoe UI", 15, "bold"),
+        self.model_chip_lbl.pack(padx=12, pady=4)
+
+        self.telemetry_lbl = ctk.CTkLabel(
+            status_strip,
+            text="Face: 0 pts · Hands: 0 · Pose: — · FPS: 0.0",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
         )
-        style.configure(
-            "TCheckbutton",
-            background="#1f2937",
-            foreground="#e5e7eb",
-            font=("Segoe UI", 10),
+        self.telemetry_lbl.grid(row=0, column=1, sticky="e")
+
+        # 2. Main content area (left camera, right fixed 340px column)
+        main = ctk.CTkFrame(self.root, fg_color="transparent")
+        main.grid(row=1, column=0, sticky="nsew", padx=12, pady=12)
+        main.grid_rowconfigure(0, weight=1)
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_columnconfigure(1, weight=0, minsize=340)
+
+        # Left: Camera Card
+        self.cam_card = ctk.CTkFrame(
+            main,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
         )
+        self.cam_card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self.cam_card.grid_rowconfigure(0, weight=1)
+        self.cam_card.grid_columnconfigure(0, weight=1)
 
-        # Top Bar
-        top = ttk.Frame(self.root, padding=(16, 12, 16, 8))
-        top.pack(fill=tk.X)
-
-        ttk.Label(
-            top, text=f"Signova — {MODEL_DISPLAY_NAME}", style="Header.TLabel"
-        ).pack(side=tk.LEFT)
-
-        self.status_lbl = ttk.Label(
-            top,
-            text="Loading AI models...",
-            foreground="#9ca3af",
-            font=("Segoe UI", 10),
+        self.video_label = ctk.CTkLabel(
+            self.cam_card,
+            text="",
+            fg_color=SURFACE_SUBTLE,
+            corner_radius=8,
         )
-        self.status_lbl.pack(side=tk.RIGHT)
+        self.video_label.grid(row=0, column=0, sticky="nsew", padx=12, pady=12)
 
-        self.model_banner_lbl = tk.Label(
-            self.root,
-            text="Checking model status...",
-            bg="#1f2937",
-            fg="#fbbf24",
-            font=("Segoe UI", 9, "bold"),
-            pady=4,
+        # Calm empty-state pill inside camera card when no hand is detected
+        self.empty_hand_pill = ctk.CTkFrame(
+            self.cam_card,
+            fg_color=BG_CARD,
+            bg_color=SURFACE_SUBTLE,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=999,
         )
-        self.model_banner_lbl.pack(fill=tk.X, padx=16, pady=(0, 4))
-
-        # Main Body
-        body = ttk.Frame(self.root, padding=(16, 4, 16, 12))
-        body.pack(fill=tk.BOTH, expand=True)
-
-        # Left: Video Panel
-        left = ttk.Frame(body, style="Card.TFrame", padding=10)
-        left.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 12))
-
-        self.video_label = tk.Label(
-            left,
-            bg="#030712",
-            fg="#9ca3af",
-            text="Starting camera...",
-            font=("Segoe UI", 12),
+        self.empty_hand_lbl = ctk.CTkLabel(
+            self.empty_hand_pill,
+            text="  Raise a hand to begin",
+            image=self.icons["hand_empty"],
+            compound="left",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
         )
-        self.video_label.pack(fill=tk.BOTH, expand=True)
+        self.empty_hand_lbl.pack(padx=16, pady=8)
+        self.empty_hand_pill.place(relx=0.5, rely=0.88, anchor="center")
 
-        # Controls Bar under video
-        ctrl = ttk.Frame(left, style="Card.TFrame", padding=(0, 10, 0, 0))
-        ctrl.pack(fill=tk.X)
+        # Right: Fixed 340px column
+        right = ctk.CTkFrame(main, fg_color="transparent", width=340)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.grid_propagate(False)
+        right.grid_columnconfigure(0, weight=1)
+        right.grid_rowconfigure(3, weight=1)
 
-        self.btn_toggle = tk.Button(
-            ctrl,
-            text="Stop Camera",
-            command=self.toggle_camera,
-            bg="#ef4444",
-            fg="#ffffff",
-            activebackground="#dc2626",
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
-        )
-        self.btn_toggle.pack(side=tk.LEFT, padx=(0, 12))
-
-        ttk.Checkbutton(
-            ctrl, text="Face Mesh (478 pts)", variable=self.show_face
-        ).pack(side=tk.LEFT, padx=6)
-        ttk.Checkbutton(ctrl, text="Hands", variable=self.show_hands).pack(
-            side=tk.LEFT, padx=6
-        )
-        ttk.Checkbutton(ctrl, text="Pose", variable=self.show_pose).pack(
-            side=tk.LEFT, padx=6
-        )
-        ttk.Checkbutton(ctrl, text="Mirror", variable=self.mirror_cam).pack(
-            side=tk.LEFT, padx=6
-        )
-        ttk.Checkbutton(
-            ctrl,
-            text="Voice (ar-EG)",
-            variable=self.voice_enabled,
-            command=self._on_voice_toggle,
-        ).pack(side=tk.LEFT, padx=6)
-
-        ttk.Label(ctrl, text="Cam:", style="Card.TLabel").pack(side=tk.RIGHT, padx=(8, 4))
-        cam_spin = ttk.Spinbox(
-            ctrl,
-            from_=0,
-            to=4,
-            width=3,
-            textvariable=self.camera_idx,
-            command=self._restart_camera,
-        )
-        cam_spin.pack(side=tk.RIGHT)
-
-        # Right: AI Output Panel
-        right = ttk.Frame(body, style="Card.TFrame", padding=14, width=350)
-        right.pack(side=tk.RIGHT, fill=tk.Y)
-        right.pack_propagate(False)
-
-        ttk.Label(
+        # 2a. Committed Letter Card (first and biggest)
+        letter_card = ctk.CTkFrame(
             right,
-            text="LANDMARK TELEMETRY",
-            style="Card.TLabel",
-            foreground="#9ca3af",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor=tk.W)
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
+        )
+        letter_card.grid(row=0, column=0, sticky="ew", pady=(0, 12))
+        letter_card.grid_columnconfigure(0, weight=1)
 
-        self.telemetry_lbl = ttk.Label(
+        ctk.CTkLabel(
+            letter_card,
+            text=_spaced("COMMITTED LETTER"),
+            font=self.font_section,
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 4))
+
+        self.live_ar_lbl = ctk.CTkLabel(
+            letter_card,
+            text="Raise a hand",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
+            height=76,
+        )
+        self.live_ar_lbl.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 2))
+
+        self.live_sub_lbl = ctk.CTkLabel(
+            letter_card,
+            text="Hold a sign steady for 0.25s",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
+        )
+        self.live_sub_lbl.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
+
+        # 2b. Top-3 Candidates Card
+        cand_card = ctk.CTkFrame(
             right,
-            text="Face: 0 pts | Hands: 0 | FPS: 0.0",
-            style="Card.TLabel",
-            foreground="#34d399",
-            font=("Consolas", 10, "bold"),
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
         )
-        self.telemetry_lbl.pack(anchor=tk.W, pady=(4, 14))
+        cand_card.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+        cand_card.grid_columnconfigure(0, weight=1)
 
-        # Live Sign Prediction
-        pred_hdr = ttk.Frame(right, style="Card.TFrame")
-        pred_hdr.pack(fill=tk.X)
-        ttk.Label(
-            pred_hdr,
-            text="LIVE PREDICTION (HOG + ONNX)",
-            style="Card.TLabel",
-            foreground="#9ca3af",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT)
+        ctk.CTkLabel(
+            cand_card,
+            text=_spaced("TOP-3 CANDIDATES"),
+            font=self.font_section,
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
 
-        mode_box = ttk.Combobox(
-            pred_hdr,
-            textvariable=self.recog_mode,
-            values=("Static Letters & Numbers", "Auto (Static + ONNX)", "Dynamic Words (ONNX)"),
-            state="readonly",
-            width=22,
-            font=("Segoe UI", 8),
+        self.cand_rows: list[tuple[ctk.CTkLabel, ctk.CTkLabel]] = []
+        for idx in range(3):
+            row_f = ctk.CTkFrame(cand_card, fg_color="transparent")
+            row_f.grid(row=idx + 1, column=0, sticky="ew", padx=12, pady=2)
+            row_f.grid_columnconfigure(0, weight=1)
+            lbl_l = ctk.CTkLabel(row_f, text="—", font=self.font_body, text_color=TEXT_PRIMARY, anchor="w")
+            lbl_l.grid(row=0, column=0, sticky="w")
+            lbl_r = ctk.CTkLabel(row_f, text="", font=self.font_body, text_color=TEXT_SECONDARY, anchor="e")
+            lbl_r.grid(row=0, column=1, sticky="e")
+            self.cand_rows.append((lbl_l, lbl_r))
+
+        self.margin_lbl = ctk.CTkLabel(
+            cand_card,
+            text="Margin: —",
+            font=self.font_body,
+            text_color=TEXT_SECONDARY,
+            anchor="w",
         )
-        mode_box.pack(side=tk.RIGHT)
-        mode_box.bind("<<ComboboxSelected>>", self._on_mode_change)
+        self.margin_lbl.grid(row=4, column=0, sticky="w", padx=12, pady=(6, 12))
 
-        self.live_ar_lbl = tk.Label(
+        # 2c. Mode & Calibration Card
+        ctrl_card = ctk.CTkFrame(
             right,
-            text="—",
-            bg="#111827",
-            fg="#38bdf8",
-            font=("Segoe UI", 24, "bold"),
-            pady=10,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
         )
-        self.live_ar_lbl.pack(fill=tk.X, pady=(6, 2))
+        ctrl_card.grid(row=2, column=0, sticky="ew", pady=(0, 12))
+        ctrl_card.grid_columnconfigure(0, weight=1)
 
-        self.live_en_lbl = ttk.Label(
-            right,
-            text="Show hands to start signing",
-            style="Card.TLabel",
-            foreground="#d1d5db",
-            font=("Segoe UI", 10),
+        ctk.CTkLabel(
+            ctrl_card,
+            text=_spaced("MODE & CALIBRATION"),
+            font=self.font_section,
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+
+        self.mode_menu = ctk.CTkOptionMenu(
+            ctrl_card,
+            variable=self.recog_mode,
+            values=["Static Letters & Numbers", "Auto (Static + ONNX)", "Dynamic Words (ONNX)"],
+            command=self._on_mode_change,
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            button_color=BORDER_CARD,
+            button_hover_color=BORDER_CARD,
+            text_color=TEXT_PRIMARY,
+            dropdown_fg_color=BG_CARD,
+            dropdown_text_color=TEXT_PRIMARY,
+            dropdown_hover_color=SURFACE_SUBTLE,
+            height=30,
         )
-        self.live_en_lbl.pack(anchor=tk.CENTER, pady=(0, 12))
+        self.mode_menu.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
 
-        # Top-3 Raw Candidates
-        ttk.Label(
-            right,
-            text="TOP-3 RAW CANDIDATES",
-            style="Card.TLabel",
-            foreground="#9ca3af",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(anchor=tk.W)
+        calib_row = ctk.CTkFrame(ctrl_card, fg_color="transparent")
+        calib_row.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 12))
+        calib_row.grid_columnconfigure(0, weight=1)
 
-        self.topk_text = tk.Text(
-            right,
-            height=6,
-            bg="#111827",
-            fg="#e5e7eb",
-            relief=tk.FLAT,
-            font=("Segoe UI", 10),
-            padx=8,
-            pady=6,
-            state=tk.DISABLED,
+        self.calib_menu = ctk.CTkOptionMenu(
+            calib_row,
+            variable=self.calib_sign_choice,
+            values=["31: ا (alif)"],
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            button_color=BORDER_CARD,
+            button_hover_color=BORDER_CARD,
+            text_color=TEXT_PRIMARY,
+            dropdown_fg_color=BG_CARD,
+            dropdown_text_color=TEXT_PRIMARY,
+            dropdown_hover_color=SURFACE_SUBTLE,
+            height=30,
         )
-        self.topk_text.pack(fill=tk.X, pady=(6, 10))
+        self.calib_menu.grid(row=0, column=0, sticky="ew", padx=(0, 6))
 
-        # HOG Calibration & Dataset Controls
-        hog_hdr = ttk.Frame(right, style="Card.TFrame")
-        hog_hdr.pack(fill=tk.X, pady=(0, 4))
-        ttk.Label(
-            hog_hdr,
-            text="HOG DATASET & CALIBRATION",
-            style="Card.TLabel",
-            foreground="#9ca3af",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT)
-        tk.Button(
-            hog_hdr,
-            text="Dataset",
-            command=self.show_dataset_window,
-            bg="#374151",
-            fg="#f3f4f6",
-            relief=tk.FLAT,
-            padx=8,
-            pady=1,
-            font=("Segoe UI", 8),
-        ).pack(side=tk.RIGHT)
-
-        hog_ctrl = ttk.Frame(right, style="Card.TFrame")
-        hog_ctrl.pack(fill=tk.X, pady=(0, 10))
-        self.calib_combo = ttk.Combobox(
-            hog_ctrl,
-            textvariable=self.calib_sign_choice,
-            values=(),
-            state="readonly",
-            width=18,
-            font=("Segoe UI", 8),
-        )
-        self.calib_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
-        self.btn_record = tk.Button(
-            hog_ctrl,
-            text="Record (HOG)",
+        self.btn_record = ctk.CTkButton(
+            calib_row,
+            text="Record",
+            image=self.icons["record"],
+            compound="left",
             command=self.start_calibration,
-            bg="#059669",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8, "bold"),
+            font=self.font_body_bold,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            text_color=ACCENT_RED,
+            border_width=1,
+            border_color=ACCENT_RED,
+            width=84,
+            height=30,
         )
-        self.btn_record.pack(side=tk.RIGHT)
+        self.btn_record.grid(row=0, column=1, padx=(0, 6))
 
-        # Committed Transcript
-        transcript_hdr = ttk.Frame(right, style="Card.TFrame")
-        transcript_hdr.pack(fill=tk.X)
-        ttk.Label(
-            transcript_hdr,
-            text="RECOGNIZED SENTENCE",
-            style="Card.TLabel",
-            foreground="#9ca3af",
-            font=("Segoe UI", 9, "bold"),
-        ).pack(side=tk.LEFT)
-
-        tk.Button(
-            transcript_hdr,
-            text="Clear",
-            command=self.clear_transcript,
-            bg="#374151",
-            fg="#f3f4f6",
-            relief=tk.FLAT,
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8),
-        ).pack(side=tk.RIGHT)
-
-        tk.Button(
-            transcript_hdr,
-            text="Speak",
-            command=self.speak_sentence,
-            bg="#0284c7",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            padx=8,
-            pady=2,
-            font=("Segoe UI", 8, "bold"),
-        ).pack(side=tk.RIGHT, padx=(0, 6))
-
-        voice_box = ttk.Combobox(
-            transcript_hdr,
-            textvariable=self.voice_choice,
-            values=list(EGYPTIAN_VOICES.keys()),
-            state="readonly",
-            width=15,
-            font=("Segoe UI", 8),
+        self.btn_dataset = ctk.CTkButton(
+            calib_row,
+            text="",
+            image=self.icons["database"],
+            command=self.show_dataset_window,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            border_width=1,
+            border_color=BORDER_CARD,
+            width=34,
+            height=30,
         )
-        voice_box.pack(side=tk.RIGHT, padx=(0, 6))
-        voice_box.bind("<<ComboboxSelected>>", self._on_voice_change)
+        self.btn_dataset.grid(row=0, column=2)
 
-        self.transcript_box = tk.Text(
+        # 2d. Transcript Card
+        trans_card = ctk.CTkFrame(
             right,
-            bg="#111827",
-            fg="#f9fafb",
-            relief=tk.FLAT,
-            font=("Segoe UI", 13),
-            padx=10,
-            pady=10,
-            wrap=tk.WORD,
-            state=tk.DISABLED,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
         )
-        self.transcript_box.pack(fill=tk.BOTH, expand=True, pady=(6, 0))
+        trans_card.grid(row=3, column=0, sticky="nsew")
+        trans_card.grid_columnconfigure(0, weight=1)
+        trans_card.grid_rowconfigure(2, weight=1)
 
+        ctk.CTkLabel(
+            trans_card,
+            text=_spaced("TRANSCRIPT"),
+            font=self.font_section,
+            text_color=TEXT_SECONDARY,
+        ).grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+
+        trans_btns = ctk.CTkFrame(trans_card, fg_color="transparent")
+        trans_btns.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        trans_btns.grid_columnconfigure(0, weight=1)
+
+        self.voice_menu = ctk.CTkOptionMenu(
+            trans_btns,
+            variable=self.voice_choice,
+            values=list(EGYPTIAN_VOICES.keys()),
+            command=self._on_voice_change,
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            button_color=BORDER_CARD,
+            button_hover_color=BORDER_CARD,
+            text_color=TEXT_PRIMARY,
+            dropdown_fg_color=BG_CARD,
+            dropdown_text_color=TEXT_PRIMARY,
+            dropdown_hover_color=SURFACE_SUBTLE,
+            height=30,
+        )
+        self.voice_menu.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+
+        ctk.CTkButton(
+            trans_btns,
+            text="Speak",
+            image=self.icons["volume_btn"],
+            compound="left",
+            command=self.speak_sentence,
+            font=self.font_body,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            border_width=1,
+            border_color=BORDER_CARD,
+            width=76,
+            height=30,
+        ).grid(row=0, column=1, padx=(0, 6))
+
+        ctk.CTkButton(
+            trans_btns,
+            text="Clear",
+            image=self.icons["trash"],
+            compound="left",
+            command=self.clear_transcript,
+            font=self.font_body,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            border_width=1,
+            border_color=BORDER_CARD,
+            width=72,
+            height=30,
+        ).grid(row=0, column=2)
+
+        self.transcript_box = ctk.CTkTextbox(
+            trans_card,
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=8,
+            wrap="word",
+            height=84,
+        )
+        self.transcript_box.grid(row=2, column=0, sticky="nsew", padx=12, pady=(0, 12))
+        self.transcript_box._textbox.tag_configure("rtl", justify="right")
+        self.transcript_box.configure(state="disabled")
+
+        # 3. Bottom Toolbar Row
+        toolbar = ctk.CTkFrame(
+            self.root,
+            fg_color=BG_CARD,
+            border_width=1,
+            border_color=BORDER_CARD,
+            corner_radius=12,
+        )
+        toolbar.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 12))
+        toolbar.grid_columnconfigure(1, weight=1)
+
+        # Left: Camera control + Cam selector
+        cam_ctrl = ctk.CTkFrame(toolbar, fg_color="transparent")
+        cam_ctrl.grid(row=0, column=0, sticky="w", padx=12, pady=10)
+
+        self.btn_toggle = ctk.CTkButton(
+            cam_ctrl,
+            text="Stop Camera",
+            image=self.icons["video_off"],
+            compound="left",
+            command=self.toggle_camera,
+            font=self.font_body_bold,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            text_color=ACCENT_RED,
+            border_width=1,
+            border_color=ACCENT_RED,
+            height=32,
+        )
+        self.btn_toggle.pack(side="left", padx=(0, 12))
+
+        ctk.CTkLabel(
+            cam_ctrl, text="Cam", font=self.font_body, text_color=TEXT_SECONDARY
+        ).pack(side="left", padx=(0, 6))
+        self.cam_menu = ctk.CTkOptionMenu(
+            cam_ctrl,
+            variable=self.camera_idx,
+            values=["0", "1", "2", "3", "4"],
+            command=lambda _v: self._restart_camera(),
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            button_color=BORDER_CARD,
+            button_hover_color=BORDER_CARD,
+            text_color=TEXT_PRIMARY,
+            dropdown_fg_color=BG_CARD,
+            dropdown_text_color=TEXT_PRIMARY,
+            width=60,
+            height=30,
+        )
+        self.cam_menu.pack(side="left")
+
+        # Right: Five toggles with icons
+        toggles = ctk.CTkFrame(toolbar, fg_color="transparent")
+        toggles.grid(row=0, column=1, sticky="e", padx=12, pady=10)
+
+        self._add_icon_toggle(toggles, "Face Mesh", self.icons["face"], self.show_face)
+        self._add_icon_toggle(toggles, "Hands", self.icons["hand"], self.show_hands)
+        self._add_icon_toggle(toggles, "Pose", self.icons["pose"], self.show_pose)
+        self._add_icon_toggle(toggles, "Mirror", self.icons["mirror"], self.mirror_cam)
+        self._add_icon_toggle(
+            toggles,
+            "Voice (ar-EG)",
+            self.icons["volume"],
+            self.voice_enabled,
+            command=self._on_voice_toggle,
+        )
+
+    def _add_icon_toggle(
+        self,
+        parent: ctk.CTkFrame,
+        label: str,
+        icon: ctk.CTkImage,
+        var: tk.BooleanVar,
+        command=None,
+    ) -> None:
+        wrap = ctk.CTkFrame(parent, fg_color="transparent")
+        wrap.pack(side="left", padx=(12, 0))
+        ctk.CTkLabel(wrap, text="", image=icon).pack(side="left", padx=(0, 4))
+        sw = ctk.CTkSwitch(
+            wrap,
+            text=label,
+            variable=var,
+            command=command,
+            font=self.font_body,
+            text_color=TEXT_PRIMARY,
+            fg_color=BORDER_CARD,
+            progress_color=ACCENT_RED,
+            button_color=BG_CARD,
+            button_hover_color=SURFACE_SUBTLE,
+            switch_width=34,
+            switch_height=18,
+        )
+        sw.pack(side="left")
+
+    # -----------------------------------------------------------------------
+    # Model Loading & State Helpers (unchanged AI logic)
+    # -----------------------------------------------------------------------
     def _load_models(self) -> None:
         self.tts = EgyptianTTS()
         self.extractor = LandmarkExtractor(num_hands=2)
@@ -458,46 +621,35 @@ class SignovaApp:
         self._latest_guesses: list[Guess] = []
         self._refresh_calib_options()
         self._update_model_banner()
-        self.status_lbl.config(
-            text=f"Ready: {MODEL_DISPLAY_NAME} + Face Mesh (478 pts)",
-            foreground="#34d399",
-        )
 
     def _update_model_banner(self) -> None:
         if self.hog_classifier.is_bootstrap:
-            self.model_banner_lbl.config(
-                text=(
-                    "BOOTSTRAP MODE: Running on hand-written default specs (not trained on real data). "
-                    "Run prepare_dataset.py and train_classifier.py to train the real model."
-                ),
-                bg="#78350f",
-                fg="#fde68a",
+            self.model_chip.configure(border_color=ACCENT_RED, fg_color=BG_CARD)
+            self.model_chip_lbl.configure(
+                text="Bootstrap mode · hand-written defaults (not trained)",
+                text_color=ACCENT_RED,
             )
         else:
             hog_tag = " + HOG" if self.hog_classifier.use_hog else ""
-            self.model_banner_lbl.config(
-                text=(
-                    f"TRAINED MODEL: {self.hog_classifier.model_label} "
-                    f"({self.hog_classifier.model_type.upper()}{hog_tag} | real predict_proba)"
-                ),
-                bg="#064e3b",
-                fg="#a7f3d0",
+            self.model_chip.configure(border_color=BORDER_CARD, fg_color=BG_CARD)
+            self.model_chip_lbl.configure(
+                text=f"{self.hog_classifier.model_label} · {self.hog_classifier.model_type.upper()}{hog_tag}",
+                text_color=TEXT_SECONDARY,
             )
 
     def _refresh_calib_options(self) -> None:
-        # Clean dataset: Letters, Numbers, and Expressions only
         items: list[str] = []
         for sid, item in sorted(self.classifier.signs.items()):
             cat = item.get("cat", "")
-            if cat in ("letters", "numbers", "expressions", "social"):
+            if cat in ("letters", "numbers"):
                 items.append(f"{sid}: {item['ar']} ({item['en']})")
-        self.calib_combo["values"] = items
-        if items and self.calib_sign_choice.get() not in items:
-            alif = next((x for x in items if x.startswith("31:")), items[0])
-            self.calib_sign_choice.set(alif)
+        if items:
+            self.calib_menu.configure(values=items)
+            if self.calib_sign_choice.get() not in items:
+                alif = next((x for x in items if x.startswith("31:")), items[0])
+                self.calib_sign_choice.set(alif)
 
-    def _on_mode_change(self, _event=None) -> None:
-        choice = self.recog_mode.get()
+    def _on_mode_change(self, choice: str) -> None:
         if "Static" in choice:
             self.decoder.mode = "hog"
         elif "Dynamic" in choice:
@@ -517,63 +669,59 @@ class SignovaApp:
             self._calib_target = (sid, ar, en)
             self._calib_hog.clear()
             self._calib_geom.clear()
-        self.btn_record.config(text="Recording...", bg="#d97706")
-        self.status_lbl.config(
-            text=f"Hold sign '{ar}' steady in front of camera...",
-            foreground="#fbbf24",
-        )
+        self.btn_record.configure(text="Recording...", fg_color=ACCENT_RED, text_color="#FFFFFF")
 
     def show_dataset_window(self) -> None:
-        win = tk.Toplevel(self.root)
-        win.title("HOG + Geometry Sign Dataset")
+        win = ctk.CTkToplevel(self.root)
+        win.title("Active Sign Dataset")
         win.geometry("480x520")
-        win.configure(bg="#111827")
+        win.configure(fg_color=BG_BASE)
 
-        ttk.Label(
-            win,
-            text="Active Static Signs in HOG + Geometry Dataset",
-            style="Header.TLabel",
-            font=("Segoe UI", 12, "bold"),
-        ).pack(padx=14, pady=(12, 4), anchor=tk.W)
-
-        txt = tk.Text(
-            win,
-            bg="#1f2937",
-            fg="#f3f4f6",
-            font=("Consolas", 10),
-            relief=tk.FLAT,
-            padx=10,
-            pady=10,
+        card = ctk.CTkFrame(
+            win, fg_color=BG_CARD, border_width=1, border_color=BORDER_CARD, corner_radius=12
         )
-        txt.pack(fill=tk.BOTH, expand=True, padx=14, pady=8)
+        card.pack(fill="both", expand=True, padx=12, pady=12)
+
+        ctk.CTkLabel(
+            card,
+            text=_spaced("ACTIVE SIGNS IN CLASSIFIER"),
+            font=self.font_section,
+            text_color=TEXT_SECONDARY,
+        ).pack(anchor="w", padx=12, pady=(12, 6))
+
+        txt = ctk.CTkTextbox(
+            card,
+            font=self.font_body,
+            fg_color=SURFACE_SUBTLE,
+            text_color=TEXT_PRIMARY,
+            border_width=1,
+            border_color=BORDER_CARD,
+        )
+        txt.pack(fill="both", expand=True, padx=12, pady=(0, 12))
 
         rows = self.hog_classifier.active_signs_summary()
-        txt.insert(tk.END, f"Total active HOG signs: {len(rows)}\n")
-        txt.insert(tk.END, f"Plus 502 dynamic signs in karsl502.onnx\n")
-        txt.insert(tk.END, "-" * 44 + "\n")
-        for sid, ar, en, can_n, cust_n in rows:
+        txt.insert("end", f"Active static classes: {len(rows)}\n")
+        txt.insert("end", f"Plus 502 dynamic signs in karsl502.onnx\n")
+        txt.insert("end", "-" * 40 + "\n")
+        for sid, ar, en, _can_n, cust_n in rows:
             tag = f" [custom:{cust_n}]" if cust_n else ""
-            txt.insert(tk.END, f"{sid:>3} | {ar:<6} | {en:<14}{tag}\n")
-        txt.config(state=tk.DISABLED)
+            txt.insert("end", f"{sid:>3} | {ar:<6} | {en:<14}{tag}\n")
+        txt.configure(state="disabled")
 
         def _reset() -> None:
             self.hog_classifier.reset_custom_samples()
             win.destroy()
-            self.status_lbl.config(
-                text="Reset HOG dataset to canonical ArSL signs.",
-                foreground="#34d399",
-            )
 
-        tk.Button(
-            win,
+        ctk.CTkButton(
+            card,
             text="Reset Custom Samples",
             command=_reset,
-            bg="#ef4444",
-            fg="#ffffff",
-            relief=tk.FLAT,
-            padx=10,
-            pady=5,
-            font=("Segoe UI", 9, "bold"),
+            font=self.font_body_bold,
+            fg_color=BG_CARD,
+            hover_color=SURFACE_SUBTLE,
+            text_color=ACCENT_RED,
+            border_width=1,
+            border_color=ACCENT_RED,
         ).pack(pady=(0, 12))
 
     def _on_live_guesses(self, guesses: list[Guess]) -> None:
@@ -587,7 +735,7 @@ class SignovaApp:
     def _on_voice_toggle(self) -> None:
         self.tts.enabled = self.voice_enabled.get()
 
-    def _on_voice_change(self, _event=None) -> None:
+    def _on_voice_change(self, _val=None) -> None:
         self.tts.set_voice(self.voice_choice.get())
 
     def speak_sentence(self) -> None:
@@ -595,10 +743,10 @@ class SignovaApp:
             self.tts.speak(" ".join(self.transcript_words), adapt_egyptian=False)
 
     def _refresh_transcript(self) -> None:
-        self.transcript_box.config(state=tk.NORMAL)
-        self.transcript_box.delete("1.0", tk.END)
-        self.transcript_box.insert(tk.END, " ".join(self.transcript_words))
-        self.transcript_box.config(state=tk.DISABLED)
+        self.transcript_box.configure(state="normal")
+        self.transcript_box.delete("1.0", "end")
+        self.transcript_box.insert("1.0", " ".join(self.transcript_words), "rtl")
+        self.transcript_box.configure(state="disabled")
 
     def clear_transcript(self) -> None:
         self.transcript_words.clear()
@@ -617,14 +765,27 @@ class SignovaApp:
             return
         self._stop_event.clear()
         self._running = True
-        self.btn_toggle.config(text="Stop Camera", bg="#ef4444", activebackground="#dc2626")
+        self.btn_toggle.configure(
+            text="Stop Camera",
+            image=self.icons["video_off"],
+            fg_color=BG_CARD,
+            text_color=ACCENT_RED,
+            border_color=ACCENT_RED,
+        )
         self._worker = threading.Thread(target=self._camera_loop, daemon=True)
         self._worker.start()
 
     def stop_camera(self) -> None:
         self._running = False
         self._stop_event.set()
-        self.btn_toggle.config(text="Start Camera", bg="#10b981", activebackground="#059669")
+        self.btn_toggle.configure(
+            text="Start Camera",
+            image=self.icons["video"],
+            fg_color=ACCENT_RED,
+            hover_color=ACCENT_RED_HOVER,
+            text_color="#FFFFFF",
+            border_color=ACCENT_RED,
+        )
 
     def _restart_camera(self) -> None:
         if self._running:
@@ -634,16 +795,17 @@ class SignovaApp:
             self.start_camera()
 
     def _camera_loop(self) -> None:
-        cap = cv2.VideoCapture(self.camera_idx.get(), cv2.CAP_DSHOW)
+        cam_id = int(self.camera_idx.get())
+        cap = cv2.VideoCapture(cam_id, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            cap = cv2.VideoCapture(self.camera_idx.get())
+            cap = cv2.VideoCapture(cam_id)
 
         if not cap.isOpened():
             self._push_ui(
                 {
                     "error": (
-                        f"Cannot open camera {self.camera_idx.get()}.\n"
-                        "Make sure no other app is using it, or try another Cam index."
+                        f"Cannot open camera {cam_id}.\n"
+                        "Make sure no other app is using it, or select another Cam index."
                     )
                 }
             )
@@ -670,7 +832,6 @@ class SignovaApp:
                 need_pose = mode_now != "hog" and (frame_idx % 2 == 0 or self.show_pose.get())
                 need_face = (mode_now != "hog" and frame_idx % 2 == 0) or self.show_face.get()
 
-                # Run AI detection on un-mirrored frame to match training orientation
                 frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 raw = self.extractor.detect(
                     frame_rgb,
@@ -695,7 +856,6 @@ class SignovaApp:
                     self._prev_wrist = (wrist[0], wrist[1])
                     is_static = (len(raw["hands"]) >= 2) or (self._hand_speed < 0.035)
 
-                    # Handle live HOG calibration recording if active
                     with self._calib_lock:
                         target = self._calib_target
                     if target is not None:
@@ -711,8 +871,7 @@ class SignovaApp:
                                 if self._calib_target is not None:
                                     self._calib_hog.append(hv)
                                     self._calib_geom.append(gv)
-                                    cnt = len(self._calib_hog)
-                                    if cnt >= self._calib_needed:
+                                    if len(self._calib_hog) >= self._calib_needed:
                                         done_target = (
                                             self._calib_target,
                                             list(self._calib_hog),
@@ -726,20 +885,14 @@ class SignovaApp:
                                 self.hog_classifier.add_samples(sid, ar, en, h_list, g_list)
                                 self.root.after(
                                     0,
-                                    lambda a=ar: (
-                                        self.btn_record.config(
-                                            text="Record (HOG)", bg="#059669"
-                                        ),
-                                        self.status_lbl.config(
-                                            text=f"Saved HOG samples for '{a}'!",
-                                            foreground="#34d399",
-                                        ),
+                                    lambda: self.btn_record.configure(
+                                        text="Record",
+                                        fg_color=BG_CARD,
+                                        text_color=ACCENT_RED,
                                     ),
                                 )
 
-                    hog_matches = self.hog_classifier.classify_frame(
-                        frame_bgr, raw, top_k=5
-                    )
+                    hog_matches = self.hog_classifier.classify_frame(frame_bgr, raw, top_k=5)
                     stab_state = self.stabilizer.update(hog_matches)
                     if (
                         self.decoder.mode == "hog"
@@ -782,17 +935,6 @@ class SignovaApp:
                 hand_count = len(raw["hands"])
                 pose_ok = "OK" if raw["pose"] else "—"
 
-                cv2.putText(
-                    frame_bgr,
-                    f"Face: {face_count} pts | Hands: {hand_count} | FPS: {fps:.1f}",
-                    (14, 28),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.65,
-                    (80, 235, 130),
-                    2,
-                    cv2.LINE_AA,
-                )
-
                 disp_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
                 self._push_ui(
                     {
@@ -823,90 +965,130 @@ class SignovaApp:
             while True:
                 data = self._ui_queue.get_nowait()
                 if "error" in data:
-                    self.video_label.config(image="", text=data["error"])
-                    self.btn_toggle.config(
-                        text="Start Camera", bg="#10b981", activebackground="#059669"
-                    )
+                    self.video_label.configure(image=None, text=data["error"], text_color=TEXT_SECONDARY)
+                    self.empty_hand_pill.place_forget()
+                    self.stop_camera()
                     continue
 
-                img = Image.fromarray(data["image"])
-                lw = max(self.video_label.winfo_width(), 320)
-                lh = max(self.video_label.winfo_height(), 240)
-                img.thumbnail((lw, lh), Image.Resampling.BILINEAR)
-                photo = ImageTk.PhotoImage(img)
-                self._photo_ref = photo
-                self.video_label.config(image=photo, text="")
+                pil_img = Image.fromarray(data["image"])
+                lw = max(self.video_label.winfo_width() - 8, 480)
+                lh = max(self.video_label.winfo_height() - 8, 360)
+                scale = min(lw / pil_img.width, lh / pil_img.height)
+                new_w = max(1, int(round(pil_img.width * scale)))
+                new_h = max(1, int(round(pil_img.height * scale)))
+                pil_img = pil_img.resize((new_w, new_h), Image.Resampling.BILINEAR)
+                ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(new_w, new_h))
+                self._video_ctk_img = ctk_img
+                self.video_label.configure(image=ctk_img, text="")
 
-                self.telemetry_lbl.config(
+                self.telemetry_lbl.configure(
                     text=(
-                        f"Face: {data['face_count']} pts | "
-                        f"Hands: {data['hand_count']} | "
-                        f"Pose: {data['pose_ok']} | "
+                        f"Face: {data['face_count']} pts · "
+                        f"Hands: {data['hand_count']} · "
+                        f"Pose: {data['pose_ok']} · "
                         f"FPS: {data['fps']:.1f}"
                     )
                 )
 
                 stab_state: StabilizerState | None = data.get("stab_state")
                 if self.decoder.mode == "hog" and stab_state is not None:
-                    if stab_state.committed is not None:
-                        c = stab_state.committed
-                        self.live_ar_lbl.config(text=c.ar, fg="#38bdf8")
-                        self.live_en_lbl.config(
-                            text=f"{c.en}  |  prob {c.p * 100:.1f}%  |  margin {stab_state.margin * 100:.1f}%"
-                        )
-                    elif stab_state.hand_present:
-                        self.live_ar_lbl.config(text="…", fg="#9ca3af")
-                        self.live_en_lbl.config(
-                            text=f"Stabilizing… (margin {stab_state.margin * 100:.1f}%)"
-                        )
-                    else:
-                        self.live_ar_lbl.config(text="—", fg="#6b7280")
-                        self.live_en_lbl.config(text="Show hand to start signing")
-
-                    self.topk_text.config(state=tk.NORMAL)
-                    self.topk_text.delete("1.0", tk.END)
-                    for i, m in enumerate(stab_state.top3, 1):
-                        self.topk_text.insert(
-                            tk.END, f"{i}. {m.ar}  —  {m.en} ({m.p * 100:.1f}%)\n"
-                        )
-                    if stab_state.hand_present:
-                        self.topk_text.insert(
-                            tk.END, f"\nMargin (top1 - top2): {stab_state.margin * 100:.1f}%"
-                        )
-                    self.topk_text.config(state=tk.DISABLED)
+                    self._render_static_state(stab_state)
                 else:
-                    guesses: list[Guess] = data["guesses"]
-                    if guesses:
-                        top = guesses[0]
-                        self.live_ar_lbl.config(text=top.ar, fg="#38bdf8")
-                        self.live_en_lbl.config(text=f"{top.en} ({top.p * 100:.1f}%)")
-                        self.topk_text.config(state=tk.NORMAL)
-                        self.topk_text.delete("1.0", tk.END)
-                        for i, g in enumerate(guesses[:3], 1):
-                            self.topk_text.insert(
-                                tk.END, f"{i}. {g.ar}  —  {g.en} ({g.p * 100:.1f}%)\n"
-                            )
-                        self.topk_text.config(state=tk.DISABLED)
+                    self._render_dynamic_state(data.get("guesses", []), data["hand_count"] > 0)
         except queue.Empty:
             pass
 
-        if not self._stop_event.is_set() or self._running:
-            self.root.after(25, self._poll_ui_queue)
+        interval = 25 if (not self._stop_event.is_set() or self._running) else 100
+        self.root.after(interval, self._poll_ui_queue)
+
+    def _render_static_state(self, stab_state: StabilizerState) -> None:
+        if not stab_state.hand_present:
+            self.empty_hand_pill.place(relx=0.5, rely=0.88, anchor="center")
+            self.live_ar_lbl.configure(
+                text="Raise a hand to begin",
+                font=self.font_body,
+                text_color=TEXT_SECONDARY,
+            )
+            self.live_sub_lbl.configure(text="Waiting for hand landmarks")
+            for idx, (lbl_l, lbl_r) in enumerate(self.cand_rows):
+                lbl_l.configure(
+                    text="No candidates yet" if idx == 0 else "",
+                    text_color=TEXT_SECONDARY,
+                )
+                lbl_r.configure(text="")
+            self.margin_lbl.configure(text="Margin: —")
+            return
+
+        self.empty_hand_pill.place_forget()
+
+        if stab_state.committed is not None:
+            c = stab_state.committed
+            self.live_ar_lbl.configure(
+                text=c.ar,
+                font=self.font_letter,
+                text_color=ACCENT_RED,
+            )
+            self.live_sub_lbl.configure(
+                text=f"{c.en} · {c.p * 100:.1f}% · margin {stab_state.margin * 100:.1f}%"
+            )
         else:
-            self.root.after(100, self._poll_ui_queue)
+            lead = stab_state.top3[0] if stab_state.top3 else None
+            lead_txt = f"{lead.ar} ({lead.en}) · {lead.p * 100:.1f}%" if lead else "Detecting..."
+            self.live_ar_lbl.configure(
+                text=lead_txt,
+                font=self.font_body_bold,
+                text_color=TEXT_PRIMARY,
+            )
+            self.live_sub_lbl.configure(
+                text=f"Stabilizing · margin {stab_state.margin * 100:.1f}%"
+            )
+
+        for idx, (lbl_l, lbl_r) in enumerate(self.cand_rows):
+            if idx < len(stab_state.top3):
+                m = stab_state.top3[idx]
+                lbl_l.configure(text=f"{idx + 1}.  {m.ar}  —  {m.en}", text_color=TEXT_PRIMARY)
+                lbl_r.configure(text=f"{m.p * 100:.1f}%")
+            else:
+                lbl_l.configure(text="", text_color=TEXT_SECONDARY)
+                lbl_r.configure(text="")
+        self.margin_lbl.configure(text=f"Top-2 margin: {stab_state.margin * 100:.1f}%")
+
+    def _render_dynamic_state(self, guesses: list[Guess], hand_present: bool) -> None:
+        if not hand_present:
+            self.empty_hand_pill.place(relx=0.5, rely=0.88, anchor="center")
+        else:
+            self.empty_hand_pill.place_forget()
+
+        if guesses:
+            top = guesses[0]
+            self.live_ar_lbl.configure(text=top.ar, font=self.font_letter, text_color=ACCENT_RED)
+            self.live_sub_lbl.configure(text=f"{top.en} · {top.p * 100:.1f}%")
+            for idx, (lbl_l, lbl_r) in enumerate(self.cand_rows):
+                if idx < len(guesses):
+                    g = guesses[idx]
+                    lbl_l.configure(text=f"{idx + 1}.  {g.ar}  —  {g.en}", text_color=TEXT_PRIMARY)
+                    lbl_r.configure(text=f"{g.p * 100:.1f}%")
+                else:
+                    lbl_l.configure(text="", text_color=TEXT_SECONDARY)
+                    lbl_r.configure(text="")
+            margin = (guesses[0].p - guesses[1].p) if len(guesses) > 1 else guesses[0].p
+            self.margin_lbl.configure(text=f"Top-2 margin: {margin * 100:.1f}%")
+        else:
+            self.live_ar_lbl.configure(
+                text="Raise a hand to begin", font=self.font_body, text_color=TEXT_SECONDARY
+            )
+            self.live_sub_lbl.configure(text="Waiting for hand landmarks")
 
     def on_close(self) -> None:
         self._stop_event.set()
-        self._running = False
         if self._worker and self._worker.is_alive():
             self._worker.join(timeout=1.5)
-        self.tts.close()
-        self.extractor.close()
         self.root.destroy()
 
 
 def main() -> None:
-    root = tk.Tk()
+    ctk.set_appearance_mode("light")
+    root = ctk.CTk()
     SignovaApp(root)
     root.mainloop()
 
