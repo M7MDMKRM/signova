@@ -62,9 +62,9 @@ FOLDER_TO_CANONICAL: dict[str, str] = {
     "seen": "س", "siin": "س", "sin": "س", "س": "س",
     "sheen": "ش", "shiin": "ش", "shin": "ش", "ش": "ش",
     "saad": "ص", "sad": "ص", "ص": "ص",
-    "daad": "ض", "dad": "ض", "ض": "ض",
+    "daad": "ض", "dad": "ض", "dhad": "ض", "ض": "ض",
     "taa": "ط", "tah": "ط", "ط": "ط",
-    "dhaa": "ظ", "zah": "ظ", "zaa": "ظ", "ظ": "ظ",
+    "dhaa": "ظ", "dha": "ظ", "zah": "ظ", "zaa": "ظ", "ظ": "ظ",
     "ain": "ع", "ayn": "ع", "ع": "ع",
     "ghain": "غ", "ghayn": "غ", "غ": "غ",
     "fa": "ف", "feh": "ف", "faa": "ف", "ف": "ف",
@@ -131,9 +131,23 @@ def infer_participant_id(source: str, class_dir: str, file_path: str) -> str:
 
 
 def iter_dataset_images(root_dir: str) -> Iterator[tuple[str, str, str]]:
-    """Yield (raw_class_name, class_dir, image_path) from a class-organized dataset root."""
+    """Yield (raw_class_name, class_dir, image_path) from class folders or ArSL21L YOLO layout."""
     if not os.path.isdir(root_dir):
         raise FileNotFoundError(f"Dataset directory not found: {root_dir}")
+
+    # Support ArSL21L nested 'data/sign_data/images' or 'sign_data/images' layout
+    for sub in ("sign_data/images", "data/sign_data/images"):
+        yolo_img_dir = os.path.join(root_dir, *sub.split("/"))
+        if os.path.isdir(yolo_img_dir):
+            for fname in sorted(os.listdir(yolo_img_dir)):
+                if os.path.splitext(fname)[1].lower() not in IMAGE_EXTS:
+                    continue
+                stem = os.path.splitext(fname)[0]
+                parts = stem.split("_")
+                # ArSL21L filename format: <pid>_<age>_<gender>_<class>_<idx>.jpg
+                raw_cls = parts[3] if len(parts) >= 5 else parts[0]
+                yield raw_cls, yolo_img_dir, os.path.join(yolo_img_dir, fname)
+            return
 
     # Support optional train/test/val wrapper directories if present
     candidates = sorted(
