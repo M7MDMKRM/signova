@@ -1,9 +1,14 @@
-"""Fast, rotation-invariant HOG + Finger-State & Geometry classifier for ArSL.
+"""Static Arabic Sign Language classifier, feature extractors, and temporal stabilizer.
 
-Combines:
-1. Rotation- and tilt-invariant 3D finger openness, curl, pinch, and spread features.
-2. Background-suppressed HOG (Histogram of Oriented Gradients) on 64x64 hand ROI.
-3. Live user calibration persistence (models/hog_dataset.npz).
+Supports:
+1. Trained scikit-learn classifier (models/arsl_classifier.joblib) using:
+   - 14-dim rotation/tilt/scale/handedness-invariant hand geometry
+   - 42-dim wrist-centered normalized hand landmarks
+   - Optional 1764-dim background-suppressed hand HOG
+2. Real predict_proba() confidence scores and top-2 probability margin.
+3. DecisionStabilizer temporal layer (10-frame rolling buffer, 7/10 + 0.10 margin commit,
+   hold while hand is still, 5-frame streak to switch, reset when hand drops).
+4. Offline bootstrap fallback (CANONICAL_ARSL_SPECS) when no trained model exists.
 """
 
 from __future__ import annotations
@@ -11,15 +16,19 @@ from __future__ import annotations
 import json
 import os
 import threading
+from collections import Counter, deque
 from dataclasses import dataclass
 
 import cv2
+import joblib
 import numpy as np
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 MODELS_DIR = os.path.join(BASE_DIR, "models")
 HOG_DATASET_PATH = os.path.join(MODELS_DIR, "hog_dataset.npz")
+TRAINED_MODEL_PATH = os.path.join(MODELS_DIR, "arsl_classifier.joblib")
 SIGNS_PATH = os.path.join(MODELS_DIR, "signs.json")
+MODEL_DISPLAY_NAME = "Unified Arabic one-handed alphabet"
 
 ROI_SIZE = 64
 ROI_PAD_RATIO = 0.25
@@ -47,9 +56,23 @@ HAND_BONES = (
     (0, 17),
 )
 
-# 14-dim invariant feature vector size:
-# 5 finger openness + 4 finger half-curl + 3 pinch/touch + 2 spread
 INV_DIM = 14
+LM_DIM = 42
+HOG_DIM = 1764
+
+# Fallback metadata for Unified Arabic one-handed alphabet + digits 0-9
+ARABIC_LABEL_META: dict[str, tuple[int, str]] = {
+    "0": (0, "0"), "1": (1, "1"), "2": (2, "2"), "3": (3, "3"), "4": (4, "4"),
+    "5": (5, "5"), "6": (6, "6"), "7": (7, "7"), "8": (8, "8"), "9": (9, "9"),
+    "ا": (31, "alif"), "ب": (32, "baa"), "ت": (33, "taa"), "ث": (34, "thaa"),
+    "ج": (35, "jiim"), "ح": (36, "haa"), "خ": (37, "khaa"), "د": (38, "daal"),
+    "ذ": (39, "dhaal"), "ر": (40, "raa"), "ز": (41, "zaay"), "س": (42, "siin"),
+    "ش": (43, "shiin"), "ص": (44, "saad"), "ض": (45, "daad"), "ط": (46, "taa'"),
+    "ظ": (47, "dhaa'"), "ع": (48, "ayn"), "غ": (49, "ghayn"), "ف": (50, "faa"),
+    "ق": (51, "qaaf"), "ك": (52, "kaaf"), "ل": (53, "laam"), "م": (54, "miim"),
+    "ن": (55, "nuun"), "ه": (56, "haa'"), "و": (57, "waaw"), "ي": (58, "yaa"),
+    "لا": (68, "laam alif"), "ة": (69, "taa marbuta"), "ال": (70, "al"),
+}
 
 
 @dataclass
@@ -58,7 +81,101 @@ class HOGMatch:
     p: float
     ar: str
     en: str
-    source: str  # "hog+state" or "custom-hog"
+    source: str  # "trained-lr", "trained-mlp", "bootstrap", or "custom-hog"
+
+
+@dataclass
+class StabilizerState:
+    committed: HOGMatch | None
+    top3: list[HOGMatch]
+    margin: float
+    just_committed: bool
+    hand_present: bool
+
+
+class DecisionStabilizer:
+    """Temporal decision layer to eliminate per-frame flicker.
+
+    Rules:
+      - Rolling buffer of the last 10 per-frame (label, confidence, margin) results.
+      - Commit a label when >= 7 of the last 10 agree AND top1 - top2 margin >= 0.10.
+      - Once committed, hold that label while the hand stays present.
+      - Switch to a different label only after 5 consecutive frames of that new label
+        also clearing the margin >= 0.10.
+      - Clear the buffer and drop the committed label when no hand is detected.
+    """
+
+    def __init__(
+        self,
+        window_size: int = 10,
+        commit_votes: int = 7,
+        min_margin: float = 0.10,
+        switch_streak: int = 5,
+    ):
+        self.window_size = window_size
+        self.commit_votes = commit_votes
+        self.min_margin = min_margin
+        self.switch_streak = switch_streak
+
+        self._buffer: deque[tuple[str, float, float]] = deque(maxlen=window_size)
+        self._committed: HOGMatch | None = None
+        self._switch_label: str | None = None
+        self._switch_count: int = 0
+
+    def reset(self) -> None:
+        self._buffer.clear()
+        self._committed = None
+        self._switch_label = None
+        self._switch_count = 0
+
+    def update(self, matches: list[HOGMatch] | None) -> StabilizerState:
+        if not matches:
+            self.reset()
+            return StabilizerState(
+                committed=None,
+                top3=[],
+                margin=0.0,
+                just_committed=False,
+                hand_present=False,
+            )
+
+        top = matches[0]
+        runner_up_p = matches[1].p if len(matches) > 1 else 0.0
+        margin = float(max(0.0, top.p - runner_up_p))
+        top3 = matches[:3]
+
+        self._buffer.append((top.ar, float(top.p), margin))
+        just_committed = False
+
+        if self._committed is None:
+            votes = sum(1 for lbl, _, _ in self._buffer if lbl == top.ar)
+            if votes >= self.commit_votes and margin >= self.min_margin:
+                self._committed = top
+                just_committed = True
+        else:
+            if top.ar != self._committed.ar and margin >= self.min_margin:
+                if top.ar == self._switch_label:
+                    self._switch_count += 1
+                else:
+                    self._switch_label = top.ar
+                    self._switch_count = 1
+
+                if self._switch_count >= self.switch_streak:
+                    self._committed = top
+                    just_committed = True
+                    self._switch_label = None
+                    self._switch_count = 0
+            else:
+                self._switch_label = None
+                self._switch_count = 0
+
+        return StabilizerState(
+            committed=self._committed,
+            top3=top3,
+            margin=margin,
+            just_committed=just_committed,
+            hand_present=True,
+        )
 
 
 def _l2_normalize(vec: np.ndarray) -> np.ndarray:
@@ -158,15 +275,20 @@ def _joint_cos(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> float:
     return float(np.clip(np.dot(v1, v2) / denom, -1.0, 1.0))
 
 
-def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.ndarray:
-    """Extract 14-dim rotation-, tilt-, scale-, and handedness-invariant finger state vector.
+def extract_normalized_landmarks(lms: list[list[float]], label: str = "Right") -> np.ndarray:
+    """Extract 42-D wrist-centered, scale-normalized, handedness-canonical (x, y) landmarks."""
+    pts = np.array([[p[0], p[1]] for p in lms], dtype=np.float32)
+    if label == "Left":
+        pts[:, 0] = 1.0 - pts[:, 0]
+    pts -= pts[0:1, :]
+    dists = np.hypot(pts[:, 0], pts[:, 1])
+    max_dist = max(float(dists.max()), 1e-6)
+    pts /= max_dist
+    return pts.reshape(LM_DIM)
 
-    Dims:
-      0..4 : Finger openness in [0, 1] for (Thumb, Index, Middle, Ring, Pinky)
-      5..8 : Finger curvature / hookness in [0, 1] for (Index, Middle, Ring, Pinky)
-      9..11: Pinch proximity in [0, 1] for (Thumb-Index, Thumb-Middle, Thumb-Ring)
-     12..13: Finger spread in [0, 1] for (Index-Middle, Ring-Pinky)
-    """
+
+def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.ndarray:
+    """Extract 14-dim rotation-, tilt-, scale-, and handedness-invariant finger state vector."""
     pts = np.array(lms, dtype=np.float32)
     if label == "Left":
         pts[:, 0] = 1.0 - pts[:, 0]
@@ -174,8 +296,7 @@ def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.nd
     pts -= pts[0:1, :]
     palm = max(float(np.linalg.norm(pts[9, :2])), 1e-5)
 
-    # 1. Thumb openness: combination of IP straightness + distance from thumb tip to pinky MCP (17)
-    thumb_straight = (-_joint_cos(pts[2], pts[3], pts[4]) + 1.0) * 0.5  # 1.0 = straight
+    thumb_straight = (-_joint_cos(pts[2], pts[3], pts[4]) + 1.0) * 0.5
     thumb_away_pinky = float(np.clip((np.linalg.norm(pts[4] - pts[17]) / palm - 0.85) / 0.75, 0.0, 1.0))
     thumb_away_index = float(np.clip((np.linalg.norm(pts[4] - pts[5]) / palm - 0.55) / 0.65, 0.0, 1.0))
     thumb_open = float(np.clip(0.35 * thumb_straight + 0.45 * thumb_away_pinky + 0.20 * thumb_away_index, 0.0, 1.0))
@@ -183,7 +304,6 @@ def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.nd
     openness = [thumb_open]
     curvatures: list[float] = []
 
-    # 2. Four fingers openness & curvature
     for chain in FINGER_CHAINS[1:]:
         mcp, pip, dip, tip = pts[chain[0]], pts[chain[1]], pts[chain[2]], pts[chain[3]]
         tip_w = float(np.linalg.norm(tip))
@@ -195,22 +315,18 @@ def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.nd
         finger_open = float(np.clip(0.50 * ratio + 0.30 * pip_straight + 0.20 * dip_straight, 0.0, 1.0))
         openness.append(finger_open)
 
-        # Curved/hooked: PIP is somewhat extended, DIP is bent
         hook = float(np.clip(pip_straight * (1.0 - dip_straight) * 1.4, 0.0, 1.0))
         curvatures.append(hook)
 
-    # 3. Pinch proximity (1.0 = touching, 0.0 = far) — gated by thumb not being tucked into palm
     pinches = []
     for f_idx, tip_id in enumerate((8, 12, 16), start=1):
         d = float(np.linalg.norm(pts[4] - pts[tip_id]) / palm)
         raw_p = float(np.clip(1.0 - (d - 0.22) / 0.45, 0.0, 1.0))
-        # Only count as a pinch if thumb is reaching out (thumb_open >= 0.35) or finger is partly open
         gate = float(np.clip((thumb_open - 0.25) / 0.25, 0.0, 1.0)) * float(
             np.clip((openness[f_idx] - 0.15) / 0.25, 0.0, 1.0)
         )
         pinches.append(raw_p * gate)
 
-    # 4. Spread between adjacent fingertips (only meaningful when both fingers are open)
     d_im = float(np.linalg.norm(pts[8] - pts[12]) / palm)
     d_rp = float(np.linalg.norm(pts[16] - pts[20]) / palm)
     spread_im = float(np.clip((d_im - 0.28) / 0.45, 0.0, 1.0)) * min(openness[1], openness[2])
@@ -222,34 +338,49 @@ def extract_hand_geometry(lms: list[list[float]], label: str = "Right") -> np.nd
     )
 
 
+def extract_combined_features(
+    lms: list[list[float]],
+    label: str = "Right",
+    frame_bgr: np.ndarray | None = None,
+    include_hog: bool = False,
+) -> np.ndarray:
+    """Concatenate 14-D geometry + 42-D normalized landmarks (+ optional 1764-D HOG)."""
+    geom = extract_hand_geometry(lms, label=label)
+    lm42 = extract_normalized_landmarks(lms, label=label)
+    parts = [geom, lm42]
+    if include_hog:
+        hog = extract_hand_hog(frame_bgr, lms, label=label) if frame_bgr is not None else None
+        if hog is None:
+            hog = np.zeros(HOG_DIM, dtype=np.float32)
+        parts.append(hog)
+    return np.concatenate(parts, axis=0).astype(np.float32)
+
+
 # ---------------------------------------------------------------------------
-# Canonical ArSL Static Dataset (Explicit Invariant Finger States + HOG)
+# Offline Bootstrap Defaults (used ONLY when models/arsl_classifier.joblib is absent)
 # ---------------------------------------------------------------------------
-# Format: (id, ar, en, (thumb, index, middle, ring, pinky, pinch_idx, spread, curved_idx))
 CANONICAL_ARSL_SPECS: list[tuple[int, str, str, tuple[float, ...]]] = [
-    # Core Arabic Letters (الحروف العربية)
-    (31, "ا", "alif",      (0.95, 0.05, 0.05, 0.05, 0.05, 0.00, 0.00, 0.00)),  # Thumb up (👍)
-    (32, "ب", "baa",       (0.15, 0.95, 0.05, 0.05, 0.05, 0.00, 0.00, 0.00)),  # Index up (☝️)
-    (33, "ت", "ta",        (0.15, 0.95, 0.95, 0.05, 0.05, 0.00, 0.70, 0.00)),  # Index+Middle V (✌️)
-    (34, "ث", "tha",       (0.15, 0.95, 0.95, 0.95, 0.05, 0.00, 0.60, 0.00)),  # 3 fingers up
-    (35, "ج", "Jiim",      (0.55, 0.45, 0.45, 0.45, 0.45, 0.35, 0.20, 0.75)),  # C-shape curved
-    (36, "ح", "Haa",       (0.80, 0.55, 0.55, 0.10, 0.10, 0.10, 0.20, 0.75)),  # 2 curved + thumb
-    (38, "د", "daal",      (0.20, 0.55, 0.05, 0.05, 0.05, 0.10, 0.00, 0.80)),  # Index hooked
-    (42, "س", "siin",      (0.15, 0.95, 0.95, 0.95, 0.95, 0.00, 0.10, 0.00)),  # 4 fingers together
-    (43, "ش", "shiin",     (0.95, 0.95, 0.95, 0.95, 0.95, 0.00, 0.90, 0.00)),  # 5 fingers spread
-    (44, "ص", "Saad",      (0.10, 0.05, 0.05, 0.05, 0.05, 0.20, 0.00, 0.00)),  # Closed fist (✊)
-    (48, "ع", "Ayn",       (0.60, 0.40, 0.40, 0.40, 0.40, 0.20, 0.50, 0.85)),  # Claw curved
-    (50, "ف", "faa",       (0.45, 0.35, 0.95, 0.95, 0.95, 0.95, 0.50, 0.20)),  # OK sign (👌)
-    (51, "ق", "qaaf",      (0.45, 0.35, 0.35, 0.05, 0.05, 0.90, 0.10, 0.30)),  # Thumb+Index+Middle pinch
-    (53, "ل", "laam",      (0.95, 0.95, 0.05, 0.05, 0.05, 0.00, 0.20, 0.00)),  # L-shape (Thumb+Index)
-    (54, "م", "miim",      (0.35, 0.30, 0.30, 0.25, 0.25, 0.90, 0.00, 0.30)),  # All tips pinched
-    (57, "و", "waaw",      (0.45, 0.35, 0.05, 0.05, 0.05, 0.95, 0.00, 0.30)),  # Thumb+Index circle
-    (58, "ي", "yaa",       (0.15, 0.05, 0.05, 0.05, 0.95, 0.00, 0.00, 0.00)),  # Pinky up
-    (68, "لا", "laam Alif", (0.95, 0.95, 0.05, 0.05, 0.95, 0.00, 0.30, 0.00)), # ILY sign (🤟)
-    # Distinct Numbers (الأرقام المميزة)
-    (0, "0", "0",          (0.65, 0.50, 0.50, 0.50, 0.50, 0.85, 0.10, 0.65)),  # O-ring
-    (3, "3", "3",          (0.95, 0.95, 0.95, 0.05, 0.05, 0.00, 0.70, 0.00)),  # Thumb+Index+Middle
-    (4, "4", "4",          (0.15, 0.95, 0.95, 0.95, 0.95, 0.00, 0.85, 0.00)),  # 4 fingers spread
+    (31, "ا", "alif",      (0.95, 0.05, 0.05, 0.05, 0.05, 0.00, 0.00, 0.00)),
+    (32, "ب", "baa",       (0.15, 0.95, 0.05, 0.05, 0.05, 0.00, 0.00, 0.00)),
+    (33, "ت", "ta",        (0.15, 0.95, 0.95, 0.05, 0.05, 0.00, 0.70, 0.00)),
+    (34, "ث", "tha",       (0.15, 0.95, 0.95, 0.95, 0.05, 0.00, 0.60, 0.00)),
+    (35, "ج", "Jiim",      (0.55, 0.45, 0.45, 0.45, 0.45, 0.35, 0.20, 0.75)),
+    (36, "ح", "Haa",       (0.80, 0.55, 0.55, 0.10, 0.10, 0.10, 0.20, 0.75)),
+    (38, "د", "daal",      (0.20, 0.55, 0.05, 0.05, 0.05, 0.10, 0.00, 0.80)),
+    (42, "س", "siin",      (0.15, 0.95, 0.95, 0.95, 0.95, 0.00, 0.10, 0.00)),
+    (43, "ش", "shiin",     (0.95, 0.95, 0.95, 0.95, 0.95, 0.00, 0.90, 0.00)),
+    (44, "ص", "Saad",      (0.10, 0.05, 0.05, 0.05, 0.05, 0.20, 0.00, 0.00)),
+    (48, "ع", "Ayn",       (0.60, 0.40, 0.40, 0.40, 0.40, 0.20, 0.50, 0.85)),
+    (50, "ف", "faa",       (0.45, 0.35, 0.95, 0.95, 0.95, 0.95, 0.50, 0.20)),
+    (51, "ق", "qaaf",      (0.45, 0.35, 0.35, 0.05, 0.05, 0.90, 0.10, 0.30)),
+    (53, "ل", "laam",      (0.95, 0.95, 0.05, 0.05, 0.05, 0.00, 0.20, 0.00)),
+    (54, "م", "miim",      (0.35, 0.30, 0.30, 0.25, 0.25, 0.90, 0.00, 0.30)),
+    (57, "و", "waaw",      (0.45, 0.35, 0.05, 0.05, 0.05, 0.95, 0.00, 0.30)),
+    (58, "ي", "yaa",       (0.15, 0.05, 0.05, 0.05, 0.95, 0.00, 0.00, 0.00)),
+    (68, "لا", "laam Alif", (0.95, 0.95, 0.05, 0.05, 0.95, 0.00, 0.30, 0.00)),
+    (0, "0", "0",          (0.65, 0.50, 0.50, 0.50, 0.50, 0.85, 0.10, 0.65)),
+    (3, "3", "3",          (0.95, 0.95, 0.95, 0.05, 0.05, 0.00, 0.70, 0.00)),
+    (4, "4", "4",          (0.15, 0.95, 0.95, 0.95, 0.95, 0.00, 0.85, 0.00)),
 ]
 
 
@@ -267,13 +398,13 @@ def _spec_to_inv_vec(spec: tuple[float, ...]) -> np.ndarray:
 
 
 def build_default_hog_dataset(save_path: str = HOG_DATASET_PATH) -> None:
-    """Generate and save the canonical invariant ArSL HOG + Finger-State dataset."""
+    """Generate and save the offline bootstrap hand-written defaults."""
     ids, ars, ens, hog_vecs, geom_vecs, is_custom = [], [], [], [], [], []
     for sign_id, ar, en, spec in CANONICAL_ARSL_SPECS:
         ids.append(sign_id)
         ars.append(ar)
         ens.append(en)
-        hog_vecs.append(np.zeros(1764, dtype=np.float32))
+        hog_vecs.append(np.zeros(HOG_DIM, dtype=np.float32))
         geom_vecs.append(_spec_to_inv_vec(spec))
         is_custom.append(False)
 
@@ -290,30 +421,51 @@ def build_default_hog_dataset(save_path: str = HOG_DATASET_PATH) -> None:
 
 
 class HOGSignClassifier:
-    """Fast hybrid HOG + Rotation-Invariant Finger-State classifier."""
+    """Static classifier for Unified Arabic one-handed alphabet + digits.
+
+    Loads trained scikit-learn Pipeline (models/arsl_classifier.joblib) when present;
+    otherwise falls back to offline bootstrap defaults and sets is_bootstrap=True.
+    """
 
     def __init__(
         self,
         dataset_path: str = HOG_DATASET_PATH,
         signs_path: str = SIGNS_PATH,
+        trained_model_path: str = TRAINED_MODEL_PATH,
     ):
         self.dataset_path = dataset_path
         self.signs_path = signs_path
+        self.trained_model_path = trained_model_path
         self._lock = threading.Lock()
+
+        self.signs_by_id: dict[int, dict] = {}
+        self.meta_by_ar: dict[str, tuple[int, str]] = dict(ARABIC_LABEL_META)
+        if os.path.exists(self.signs_path):
+            with open(self.signs_path, "r", encoding="utf-8") as f:
+                for item in json.load(f):
+                    sid = int(item["id"])
+                    self.signs_by_id[sid] = item
+                    ar = str(item.get("ar", "")).strip()
+                    en = str(item.get("en", ar)).strip()
+                    if ar and ar not in self.meta_by_ar:
+                        self.meta_by_ar[ar] = (sid, en)
+
+        self._pipeline = None
+        self.is_bootstrap = True
+        self.use_hog = False
+        self.model_type = "bootstrap"
+        self.model_label = MODEL_DISPLAY_NAME
+
+        if os.path.exists(self.trained_model_path):
+            self._load_trained_model(self.trained_model_path)
 
         if not os.path.exists(self.dataset_path):
             build_default_hog_dataset(self.dataset_path)
 
-        self.signs_by_id: dict[int, dict] = {}
-        if os.path.exists(self.signs_path):
-            with open(self.signs_path, "r", encoding="utf-8") as f:
-                for item in json.load(f):
-                    self.signs_by_id[int(item["id"])] = item
-
         self.ids = np.empty((0,), dtype=np.int32)
         self.ars = np.empty((0,), dtype=object)
         self.ens = np.empty((0,), dtype=object)
-        self.hog_vecs = np.empty((0, 1764), dtype=np.float32)
+        self.hog_vecs = np.empty((0, HOG_DIM), dtype=np.float32)
         self.geom_vecs = np.empty((0, INV_DIM), dtype=np.float32)
         self.is_custom = np.empty((0,), dtype=bool)
         self.load()
@@ -321,6 +473,21 @@ class HOGSignClassifier:
         if self.geom_vecs.shape[1] != INV_DIM:
             build_default_hog_dataset(self.dataset_path)
             self.load()
+
+    def _load_trained_model(self, path: str) -> None:
+        bundle = joblib.load(path)
+        self._pipeline = bundle["pipeline"]
+        self.use_hog = bool(bundle.get("use_hog", False))
+        self.model_type = str(bundle.get("model_type", "sklearn"))
+        self.model_label = str(bundle.get("label", MODEL_DISPLAY_NAME))
+        self.is_bootstrap = False
+
+    def reload_trained_model(self) -> bool:
+        if os.path.exists(self.trained_model_path):
+            with self._lock:
+                self._load_trained_model(self.trained_model_path)
+            return True
+        return False
 
     def load(self) -> None:
         with self._lock:
@@ -370,6 +537,14 @@ class HOGSignClassifier:
         self.load()
 
     def active_signs_summary(self) -> list[tuple[int, str, str, int, int]]:
+        if not self.is_bootstrap and self._pipeline is not None:
+            rows = []
+            for idx, cls in enumerate(self._pipeline.classes_):
+                ar = str(cls)
+                sid, en = self.meta_by_ar.get(ar, (1000 + idx, ar))
+                rows.append((sid, ar, en, 1, 0))
+            return sorted(rows, key=lambda x: x[0])
+
         with self._lock:
             summary: dict[int, list] = {}
             for sid, ar, en, cust in zip(self.ids, self.ars, self.ens, self.is_custom):
@@ -385,80 +560,11 @@ class HOGSignClassifier:
         raw: dict,
         top_k: int = 5,
     ) -> list[HOGMatch]:
-        """Classify 1-hand static signs and 2-hand / face-relative expressions."""
+        """Per-frame scorer for single-hand letters and numbers."""
         hands = raw.get("hands", [])
         if not hands:
             return []
-
-        # 1. Two-hand expressions
-        if len(hands) >= 2:
-            w1 = hands[0]["lms"][0]
-            w2 = hands[1]["lms"][0]
-            both_raised = w1[1] < 0.78 and w2[1] < 0.78
-            wrist_dist = float(np.hypot(w1[0] - w2[0], w1[1] - w2[1]))
-            if both_raised:
-                if wrist_dist >= 0.14:
-                    return [
-                        HOGMatch(
-                            id=502,
-                            p=0.95,
-                            ar="لا إله إلا الله",
-                            en="La ilaha illallah",
-                            source="expr-2hand",
-                        ),
-                        HOGMatch(
-                            id=503,
-                            p=0.04,
-                            ar="الحمد لله",
-                            en="Alhamdulillah",
-                            source="expr-2hand",
-                        ),
-                    ]
-                return [
-                    HOGMatch(
-                        id=503,
-                        p=0.92,
-                        ar="الحمد لله",
-                        en="Alhamdulillah",
-                        source="expr-2hand",
-                    )
-                ]
-
-        # 2. Face-relative 1-hand expressions (only when hand is right next to face)
-        primary = hands[0]
-        face = raw.get("face")
-        if face and len(face) > 152:
-            geom_now = extract_hand_geometry(primary["lms"], label=primary["label"])
-            open_count = sum(1 for v in geom_now[1:5] if v > 0.65)
-            if open_count >= 3:
-                tip = primary["lms"][8]
-                forehead = face[10]
-                chin = face[152]
-                d_forehead = float(np.hypot(tip[0] - forehead[0], tip[1] - forehead[1]))
-                d_chin = float(np.hypot(tip[0] - chin[0], tip[1] - chin[1]))
-                if d_forehead < 0.16:
-                    return [
-                        HOGMatch(
-                            id=289,
-                            p=0.88,
-                            ar="السلام عليكم",
-                            en="Assalamu Alaikum",
-                            source="expr-face",
-                        )
-                    ]
-                if d_chin < 0.14:
-                    return [
-                        HOGMatch(
-                            id=292,
-                            p=0.88,
-                            ar="شكراً",
-                            en="Shukran",
-                            source="expr-face",
-                        )
-                    ]
-
-        # 3. Single-hand HOG + Invariant Finger-State classification
-        return self.classify(frame_bgr, primary, top_k=top_k)
+        return self.classify(frame_bgr, hands[0], top_k=top_k)
 
     def classify(
         self,
@@ -468,15 +574,39 @@ class HOGSignClassifier:
     ) -> list[HOGMatch]:
         lms = hand["lms"]
         label = hand["label"]
-        geom_vec = extract_hand_geometry(lms, label=label)
 
+        if not self.is_bootstrap and self._pipeline is not None:
+            feat = extract_combined_features(
+                lms, label=label, frame_bgr=frame_bgr, include_hog=self.use_hog
+            )
+            with self._lock:
+                probs = self._pipeline.predict_proba(feat.reshape(1, -1))[0]
+                classes = self._pipeline.classes_
+
+            order = np.argsort(probs)[::-1][:top_k]
+            src_tag = f"trained-{self.model_type}"
+            results: list[HOGMatch] = []
+            for idx in order:
+                ar = str(classes[idx])
+                sid, en = self.meta_by_ar.get(ar, (1000 + int(idx), ar))
+                results.append(
+                    HOGMatch(
+                        id=sid,
+                        p=float(probs[idx]),
+                        ar=ar,
+                        en=en,
+                        source=src_tag,
+                    )
+                )
+            return results
+
+        # Offline bootstrap fallback (no trained model yet)
+        geom_vec = extract_hand_geometry(lms, label=label)
         with self._lock:
             if len(self.ids) == 0:
                 return []
 
-            # RBF similarity on invariant finger-state features (0..1)
             diff = self.geom_vecs - geom_vec[None, :]
-            # Emphasize the 5 finger openness dims (0..4)
             weights = np.array(
                 [2.2, 2.5, 2.5, 2.2, 2.2, 1.0, 1.0, 0.8, 0.8, 1.8, 1.0, 0.5, 1.2, 1.0],
                 dtype=np.float32,
@@ -516,19 +646,15 @@ class HOGSignClassifier:
         if not ranked:
             return []
 
-        scores_arr = np.array([v[0] for _, v in ranked], dtype=np.float32)
-        shifted = (scores_arr - np.max(scores_arr)) * 10.0
-        probs = np.exp(shifted) / np.sum(np.exp(shifted))
-        top_sim = ranked[0][1][0]
-        sim_gate = float(np.clip((top_sim - 0.35) / 0.50, 0.10, 1.0))
-
+        scores_arr = np.array([max(v[0], 1e-8) for _, v in ranked], dtype=np.float32)
+        probs = scores_arr / np.sum(scores_arr)
         return [
             HOGMatch(
                 id=sid,
-                p=float(p * sim_gate),
+                p=float(p),
                 ar=ar,
                 en=en,
-                source="custom-hog" if is_cust else "hog+state",
+                source="custom-hog" if is_cust else "bootstrap",
             )
             for (sid, (sc, ar, en, is_cust)), p in zip(ranked, probs)
         ]

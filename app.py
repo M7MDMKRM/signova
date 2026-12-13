@@ -13,7 +13,10 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from signova_hog import (
+    MODEL_DISPLAY_NAME,
+    DecisionStabilizer,
     HOGSignClassifier,
+    StabilizerState,
     extract_hand_geometry,
     extract_hand_hog,
 )
@@ -87,7 +90,7 @@ def draw_landmarks(
 class SignovaApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("Signova — Arabic Sign Language + 478-Point Face Mesh")
+        self.root.title(f"Signova — {MODEL_DISPLAY_NAME}")
         self.root.geometry("1180x740")
         self.root.minsize(980, 640)
         self.root.configure(bg="#111827")
@@ -105,7 +108,7 @@ class SignovaApp:
         self.voice_enabled = tk.BooleanVar(value=True)
         self.voice_choice = tk.StringVar(value="Salma (ar-EG)")
         self.camera_idx = tk.IntVar(value=0)
-        self.recog_mode = tk.StringVar(value="Auto (HOG + ONNX)")
+        self.recog_mode = tk.StringVar(value="Static Letters & Numbers")
         self.calib_sign_choice = tk.StringVar(value="31: ا (alif)")
 
         self._latest_hog_guesses: list[Guess] = []
@@ -158,7 +161,7 @@ class SignovaApp:
         top.pack(fill=tk.X)
 
         ttk.Label(
-            top, text="Signova — Arabic Sign Language & Face Mesh", style="Header.TLabel"
+            top, text=f"Signova — {MODEL_DISPLAY_NAME}", style="Header.TLabel"
         ).pack(side=tk.LEFT)
 
         self.status_lbl = ttk.Label(
@@ -168,6 +171,16 @@ class SignovaApp:
             font=("Segoe UI", 10),
         )
         self.status_lbl.pack(side=tk.RIGHT)
+
+        self.model_banner_lbl = tk.Label(
+            self.root,
+            text="Checking model status...",
+            bg="#1f2937",
+            fg="#fbbf24",
+            font=("Segoe UI", 9, "bold"),
+            pady=4,
+        )
+        self.model_banner_lbl.pack(fill=tk.X, padx=16, pady=(0, 4))
 
         # Main Body
         body = ttk.Frame(self.root, padding=(16, 4, 16, 12))
@@ -270,9 +283,9 @@ class SignovaApp:
         mode_box = ttk.Combobox(
             pred_hdr,
             textvariable=self.recog_mode,
-            values=("Auto (HOG + ONNX)", "Static Letters (HOG)", "Dynamic Words (ONNX)"),
+            values=("Static Letters & Numbers", "Auto (Static + ONNX)", "Dynamic Words (ONNX)"),
             state="readonly",
-            width=19,
+            width=22,
             font=("Segoe UI", 8),
         )
         mode_box.pack(side=tk.RIGHT)
@@ -297,10 +310,10 @@ class SignovaApp:
         )
         self.live_en_lbl.pack(anchor=tk.CENTER, pady=(0, 12))
 
-        # Top-5 Candidates
+        # Top-3 Raw Candidates
         ttk.Label(
             right,
-            text="TOP-5 CANDIDATES",
+            text="TOP-3 RAW CANDIDATES",
             style="Card.TLabel",
             foreground="#9ca3af",
             font=("Segoe UI", 9, "bold"),
@@ -429,18 +442,47 @@ class SignovaApp:
         self.extractor = LandmarkExtractor(num_hands=2)
         self.classifier = SignClassifier()
         self.hog_classifier = HOGSignClassifier()
+        self.stabilizer = DecisionStabilizer(
+            window_size=10,
+            commit_votes=7,
+            min_margin=0.10,
+            switch_streak=5,
+        )
         self.decoder = SignDecoder(
             classify_fn=lambda seq: self.classifier.classify(seq, k=5),
             on_live=self._on_live_guesses,
             on_commit=self._on_commit_guess,
             static_fn=lambda: list(self._latest_hog_guesses),
         )
+        self.decoder.mode = "hog"
         self._latest_guesses: list[Guess] = []
         self._refresh_calib_options()
+        self._update_model_banner()
         self.status_lbl.config(
-            text="Ready: HOG + Geometry + karsl502.onnx + Face Mesh (478 pts)",
+            text=f"Ready: {MODEL_DISPLAY_NAME} + Face Mesh (478 pts)",
             foreground="#34d399",
         )
+
+    def _update_model_banner(self) -> None:
+        if self.hog_classifier.is_bootstrap:
+            self.model_banner_lbl.config(
+                text=(
+                    "BOOTSTRAP MODE: Running on hand-written default specs (not trained on real data). "
+                    "Run prepare_dataset.py and train_classifier.py to train the real model."
+                ),
+                bg="#78350f",
+                fg="#fde68a",
+            )
+        else:
+            hog_tag = " + HOG" if self.hog_classifier.use_hog else ""
+            self.model_banner_lbl.config(
+                text=(
+                    f"TRAINED MODEL: {self.hog_classifier.model_label} "
+                    f"({self.hog_classifier.model_type.upper()}{hog_tag} | real predict_proba)"
+                ),
+                bg="#064e3b",
+                fg="#a7f3d0",
+            )
 
     def _refresh_calib_options(self) -> None:
         # Clean dataset: Letters, Numbers, and Expressions only
@@ -462,6 +504,7 @@ class SignovaApp:
             self.decoder.mode = "onnx"
         else:
             self.decoder.mode = "auto"
+        self.stabilizer.reset()
         self.decoder.reset()
 
     def start_calibration(self) -> None:
@@ -559,6 +602,7 @@ class SignovaApp:
 
     def clear_transcript(self) -> None:
         self.transcript_words.clear()
+        self.stabilizer.reset()
         self.decoder.reset()
         self._refresh_transcript()
 
@@ -696,6 +740,14 @@ class SignovaApp:
                     hog_matches = self.hog_classifier.classify_frame(
                         frame_bgr, raw, top_k=5
                     )
+                    stab_state = self.stabilizer.update(hog_matches)
+                    if (
+                        self.decoder.mode == "hog"
+                        and stab_state.just_committed
+                        and stab_state.committed is not None
+                    ):
+                        c = stab_state.committed
+                        self._on_commit_guess(Guess(id=c.id, p=c.p, ar=c.ar, en=c.en))
                     self._latest_hog_guesses = [
                         Guess(id=m.id, p=m.p, ar=m.ar, en=m.en) for m in hog_matches
                     ]
@@ -703,10 +755,12 @@ class SignovaApp:
                     self._prev_wrist = None
                     self._hand_speed = 0.0
                     self._latest_hog_guesses = []
+                    stab_state = self.stabilizer.update([])
 
                 feat = extract_features(raw)
                 t_ms = time.perf_counter() * 1000.0
-                self.decoder.push(t_ms, feat, has_hand, is_static=is_static)
+                if self.decoder.mode != "hog":
+                    self.decoder.push(t_ms, feat, has_hand, is_static=is_static)
 
                 draw_landmarks(
                     frame_bgr,
@@ -748,6 +802,7 @@ class SignovaApp:
                         "pose_ok": pose_ok,
                         "fps": fps,
                         "guesses": list(self._latest_guesses),
+                        "stab_state": stab_state,
                     }
                 )
         except Exception as exc:
@@ -791,18 +846,47 @@ class SignovaApp:
                     )
                 )
 
-                guesses: list[Guess] = data["guesses"]
-                if guesses:
-                    top = guesses[0]
-                    self.live_ar_lbl.config(text=top.ar)
-                    self.live_en_lbl.config(text=f"{top.en} ({top.p * 100:.1f}%)")
+                stab_state: StabilizerState | None = data.get("stab_state")
+                if self.decoder.mode == "hog" and stab_state is not None:
+                    if stab_state.committed is not None:
+                        c = stab_state.committed
+                        self.live_ar_lbl.config(text=c.ar, fg="#38bdf8")
+                        self.live_en_lbl.config(
+                            text=f"{c.en}  |  prob {c.p * 100:.1f}%  |  margin {stab_state.margin * 100:.1f}%"
+                        )
+                    elif stab_state.hand_present:
+                        self.live_ar_lbl.config(text="…", fg="#9ca3af")
+                        self.live_en_lbl.config(
+                            text=f"Stabilizing… (margin {stab_state.margin * 100:.1f}%)"
+                        )
+                    else:
+                        self.live_ar_lbl.config(text="—", fg="#6b7280")
+                        self.live_en_lbl.config(text="Show hand to start signing")
+
                     self.topk_text.config(state=tk.NORMAL)
                     self.topk_text.delete("1.0", tk.END)
-                    for i, g in enumerate(guesses, 1):
+                    for i, m in enumerate(stab_state.top3, 1):
                         self.topk_text.insert(
-                            tk.END, f"{i}. {g.ar}  —  {g.en} ({g.p * 100:.1f}%)\n"
+                            tk.END, f"{i}. {m.ar}  —  {m.en} ({m.p * 100:.1f}%)\n"
+                        )
+                    if stab_state.hand_present:
+                        self.topk_text.insert(
+                            tk.END, f"\nMargin (top1 - top2): {stab_state.margin * 100:.1f}%"
                         )
                     self.topk_text.config(state=tk.DISABLED)
+                else:
+                    guesses: list[Guess] = data["guesses"]
+                    if guesses:
+                        top = guesses[0]
+                        self.live_ar_lbl.config(text=top.ar, fg="#38bdf8")
+                        self.live_en_lbl.config(text=f"{top.en} ({top.p * 100:.1f}%)")
+                        self.topk_text.config(state=tk.NORMAL)
+                        self.topk_text.delete("1.0", tk.END)
+                        for i, g in enumerate(guesses[:3], 1):
+                            self.topk_text.insert(
+                                tk.END, f"{i}. {g.ar}  —  {g.en} ({g.p * 100:.1f}%)\n"
+                            )
+                        self.topk_text.config(state=tk.DISABLED)
         except queue.Empty:
             pass
 
