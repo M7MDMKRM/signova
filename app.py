@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import queue
 import threading
 import time
@@ -28,7 +29,7 @@ from signova_model import (
     SignDecoder,
     extract_features,
 )
-from signova_tts import EGYPTIAN_VOICES, EgyptianTTS
+from signova_tts import ALL_STATIC_LABELS, EGYPTIAN_VOICES, EgyptianTTS
 from ui_icons import render_icon
 
 # ---------------------------------------------------------------------------
@@ -602,6 +603,7 @@ class SignovaApp:
     # -----------------------------------------------------------------------
     def _load_models(self) -> None:
         self.tts = EgyptianTTS()
+        self.tts.warm_cache_async(list(ALL_STATIC_LABELS))
         self.extractor = LandmarkExtractor(num_hands=2)
         self.classifier = SignClassifier()
         self.hog_classifier = HOGSignClassifier()
@@ -737,6 +739,7 @@ class SignovaApp:
 
     def _on_voice_change(self, _val=None) -> None:
         self.tts.set_voice(self.voice_choice.get())
+        self.tts.warm_cache_async(list(ALL_STATIC_LABELS))
 
     def speak_sentence(self) -> None:
         if self.transcript_words:
@@ -1081,12 +1084,29 @@ class SignovaApp:
 
     def on_close(self) -> None:
         self._stop_event.set()
+        if hasattr(self, "tts"):
+            self.tts.close()
         if self._worker and self._worker.is_alive():
             self._worker.join(timeout=1.5)
         self.root.destroy()
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Signova Desktop App")
+    parser.add_argument(
+        "--warm-tts",
+        action="store_true",
+        help="Pre-synthesize all 40 static letter/number labels into .tts_cache and exit.",
+    )
+    args = parser.parse_args()
+
+    if args.warm_tts:
+        tts = EgyptianTTS()
+        written, elapsed = tts.warm_cache(list(ALL_STATIC_LABELS))
+        print(f"Warmed TTS cache: wrote {written} new files in {elapsed:.2f}s")
+        tts.close()
+        return
+
     ctk.set_appearance_mode("light")
     root = ctk.CTk()
     SignovaApp(root)

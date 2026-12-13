@@ -1,15 +1,17 @@
 """Egyptian Colloquial Arabic (ar-EG) Text-to-Speech module for Signova.
 
 Uses Microsoft Edge Neural Egyptian Arabic voices (ar-EG-SalmaNeural / ar-EG-ShakirNeural)
-with local MP3 caching and an offline pyttsx3 fallback, running on a non-blocking
-background worker thread.
+with local MP3 caching (keyed by voice + text), pre-warming, non-blocking async MCI
+playback, and an offline pyttsx3 fallback.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import ctypes
 import hashlib
+import itertools
 import os
 import queue
 import re
@@ -23,6 +25,14 @@ EGYPTIAN_VOICES = {
     "Salma (ar-EG)": "ar-EG-SalmaNeural",
     "Shakir (ar-EG)": "ar-EG-ShakirNeural",
 }
+
+# All 40 static classes: 30 Arabic letters + 10 digits (0-9)
+ALL_STATIC_LABELS: tuple[str, ...] = (
+    "ا", "ب", "ت", "ث", "ج", "ح", "خ", "د", "ذ", "ر",
+    "ز", "س", "ش", "ص", "ض", "ط", "ظ", "ع", "غ", "ف",
+    "ق", "ك", "ل", "م", "ن", "ه", "و", "ي", "لا", "ة",
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+)
 
 # Map formal KArSL Arabic labels to natural Egyptian colloquial Arabic when appropriate.
 COLLOQUIAL_MAP = {
@@ -113,7 +123,11 @@ COLLOQUIAL_MAP = {
     "و": "واو",
     "ي": "ياء",
     "لا": "لام ألف",
+    "ة": "تاء مربوطة",
 }
+
+_ALIAS_COUNTER = itertools.count(1)
+_ALIAS_LOCK = threading.Lock()
 
 
 def to_egyptian_speech(text: str) -> str:
@@ -124,7 +138,6 @@ def to_egyptian_speech(text: str) -> str:
     if raw in COLLOQUIAL_MAP:
         return COLLOQUIAL_MAP[raw]
 
-    # Strip Latin characters and parenthetical hints, take primary option before '/'.
     cleaned = re.sub(r"[A-Za-z]+", "", raw)
     cleaned = re.sub(r"\([^)]*\)", "", cleaned)
     if "/" in cleaned:
@@ -133,25 +146,28 @@ def to_egyptian_speech(text: str) -> str:
     return COLLOQUIAL_MAP.get(cleaned, cleaned) or raw
 
 
-def _play_mp3_windows(path: str) -> None:
-    """Play an MP3 file synchronously using Windows MCI (winmm.dll)."""
-    winmm = ctypes.windll.winmm
-    alias = f"signova_{int(time.time() * 1000)}_{threading.get_ident()}"
+def _mci_send(cmd: str) -> tuple[int, str]:
     buf = ctypes.create_unicode_buffer(256)
+    rc = ctypes.windll.winmm.mciSendStringW(cmd, buf, len(buf), 0)
+    return rc, buf.value
 
-    def mci(cmd: str) -> int:
-        return winmm.mciSendStringW(cmd, buf, len(buf), 0)
 
-    if mci(f'open "{path}" type mpegvideo alias {alias}') != 0:
-        raise RuntimeError("MCI failed to open audio")
-    try:
-        mci(f"play {alias} wait")
-    finally:
-        mci(f"close {alias}")
+def _play_mp3_async(path: str) -> str:
+    """Open and start playing an MP3 asynchronously via Windows MCI; returns the unique alias."""
+    with _ALIAS_LOCK:
+        alias = f"signova_{os.getpid()}_{next(_ALIAS_COUNTER)}"
+    rc, _ = _mci_send(f'open "{path}" type mpegvideo alias {alias}')
+    if rc != 0:
+        raise RuntimeError(f"MCI failed to open audio: {path}")
+    rc, _ = _mci_send(f"play {alias}")
+    if rc != 0:
+        _mci_send(f"close {alias}")
+        raise RuntimeError(f"MCI failed to play audio: {path}")
+    return alias
 
 
 class EgyptianTTS:
-    """Non-blocking Egyptian Arabic TTS player with caching and offline fallback."""
+    """Non-blocking Egyptian Arabic TTS player with cache warming and offline fallback."""
 
     def __init__(self, voice_name: str = "ar-EG-SalmaNeural"):
         os.makedirs(CACHE_DIR, exist_ok=True)
@@ -159,6 +175,10 @@ class EgyptianTTS:
         self.enabled = True
         self._queue: queue.Queue[str | None] = queue.Queue(maxsize=16)
         self._stop = threading.Event()
+        self._active_aliases: list[str] = []
+        self._alias_lock = threading.Lock()
+        self._synth_lock = threading.Lock()
+        self._warm_thread: threading.Thread | None = None
         self._thread = threading.Thread(target=self._worker, daemon=True)
         self._thread.start()
 
@@ -185,11 +205,99 @@ class EgyptianTTS:
     def _synthesize_edge(self, text: str, voice: str, out_path: str) -> None:
         import edge_tts
 
-        async def _run() -> None:
-            comm = edge_tts.Communicate(text, voice)
-            await comm.save(out_path)
+        tmp_path = f"{out_path}.{threading.get_ident()}.tmp"
+        try:
+            async def _run() -> None:
+                comm = edge_tts.Communicate(text, voice)
+                await comm.save(tmp_path)
 
-        asyncio.run(_run())
+            asyncio.run(_run())
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                raise RuntimeError("Edge TTS produced empty audio file")
+            os.replace(tmp_path, out_path)
+        except Exception:
+            for p in (tmp_path, out_path):
+                if os.path.exists(p) and (p == tmp_path or os.path.getsize(p) == 0):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            raise
+
+    def _ensure_cached(self, spoken: str, voice: str) -> tuple[str, bool]:
+        """Return (mp3_path, was_synthesized_now). Removes any zero-byte cached file first."""
+        mp3_path = self._cache_path(spoken, voice)
+        if os.path.exists(mp3_path) and os.path.getsize(mp3_path) == 0:
+            try:
+                os.remove(mp3_path)
+            except OSError:
+                pass
+        if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 0:
+            return mp3_path, False
+
+        with self._synth_lock:
+            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 0:
+                return mp3_path, False
+            self._synthesize_edge(spoken, voice, mp3_path)
+            return mp3_path, True
+
+    def warm_cache(
+        self,
+        texts: list[str],
+        adapt_egyptian: bool = True,
+        voice: str | None = None,
+    ) -> tuple[int, float]:
+        """Pre-synthesize all labels into .tts_cache without playing them."""
+        t0 = time.perf_counter()
+        target_voice = voice or self.voice_name
+        written = 0
+        seen: set[str] = set()
+
+        for raw in texts:
+            if self._stop.is_set():
+                break
+            spoken = to_egyptian_speech(raw) if adapt_egyptian else raw.strip()
+            if not spoken or spoken in seen:
+                continue
+            seen.add(spoken)
+            try:
+                _, created = self._ensure_cached(spoken, target_voice)
+                if created:
+                    written += 1
+            except Exception:
+                continue
+
+        elapsed = time.perf_counter() - t0
+        return written, elapsed
+
+    def warm_cache_async(
+        self,
+        texts: list[str],
+        adapt_egyptian: bool = True,
+        voice: str | None = None,
+    ) -> None:
+        """Warm the TTS cache on a background daemon thread."""
+        self._warm_thread = threading.Thread(
+            target=self.warm_cache,
+            args=(list(texts), adapt_egyptian, voice),
+            daemon=True,
+        )
+        self._warm_thread.start()
+
+    def _reap_finished_aliases(self, force_close_all: bool = False) -> None:
+        with self._alias_lock:
+            still_playing: list[str] = []
+            for alias in self._active_aliases:
+                if force_close_all:
+                    _mci_send(f"stop {alias}")
+                    _mci_send(f"close {alias}")
+                    continue
+                rc, mode = _mci_send(f"status {alias} mode")
+                if rc != 0 or mode.strip().lower() != "playing":
+                    _mci_send(f"close {alias}")
+                else:
+                    still_playing.append(alias)
+            self._active_aliases = still_playing
 
     def _speak_offline(self, text: str) -> None:
         import pyttsx3
@@ -205,8 +313,9 @@ class EgyptianTTS:
 
     def _worker(self) -> None:
         while not self._stop.is_set():
+            self._reap_finished_aliases()
             try:
-                text = self._queue.get(timeout=0.2)
+                text = self._queue.get(timeout=0.05)
             except queue.Empty:
                 continue
             if text is None:
@@ -215,16 +324,18 @@ class EgyptianTTS:
                 continue
 
             voice = self.voice_name
-            mp3_path = self._cache_path(text, voice)
             try:
-                if not os.path.exists(mp3_path) or os.path.getsize(mp3_path) == 0:
-                    self._synthesize_edge(text, voice, mp3_path)
-                _play_mp3_windows(mp3_path)
+                mp3_path, _ = self._ensure_cached(text, voice)
+                alias = _play_mp3_async(mp3_path)
+                with self._alias_lock:
+                    self._active_aliases.append(alias)
             except Exception:
                 try:
                     self._speak_offline(text)
                 except Exception:
                     pass
+
+        self._reap_finished_aliases(force_close_all=True)
 
     def close(self) -> None:
         self._stop.set()
@@ -234,3 +345,30 @@ class EgyptianTTS:
             pass
         if self._thread.is_alive():
             self._thread.join(timeout=1.5)
+        self._reap_finished_aliases(force_close_all=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Signova Egyptian Arabic TTS utility.")
+    parser.add_argument(
+        "--warm-tts",
+        action="store_true",
+        help="Pre-synthesize all 40 static letter/number labels into .tts_cache and exit.",
+    )
+    parser.add_argument(
+        "--voice",
+        type=str,
+        default="ar-EG-SalmaNeural",
+        help="Voice ID or label (default: ar-EG-SalmaNeural).",
+    )
+    args = parser.parse_args()
+
+    if args.warm_tts:
+        tts = EgyptianTTS(voice_name=EGYPTIAN_VOICES.get(args.voice, args.voice))
+        written, elapsed = tts.warm_cache(list(ALL_STATIC_LABELS))
+        print(f"Warmed TTS cache: wrote {written} new files in {elapsed:.2f}s ({CACHE_DIR})")
+        tts.close()
+
+
+if __name__ == "__main__":
+    main()
