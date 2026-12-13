@@ -3,3 +3,5 @@ __pycache__/
 .tts_cache/
 *.log
 .venv/
+datasets/
+data/*.csv
