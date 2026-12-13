@@ -72,7 +72,7 @@ def draw_landmarks(
         for pt in raw["face"]:
             x, y = int(pt[0] * w), int(pt[1] * h)
             if 0 <= x < w and 0 <= y < h:
-                cv2.circle(frame_bgr, (x, y), 1, (235, 235, 235), -1, lineType=cv2.LINE_AA)
+                cv2.circle(frame_bgr, (x, y), 1, (40, 40, 198), -1, lineType=cv2.LINE_AA)
 
     if show_pose and raw["pose"]:
         pose = raw["pose"]
@@ -124,7 +124,7 @@ class SignovaApp:
         self.show_pose = tk.BooleanVar(value=True)
         self.mirror_cam = tk.BooleanVar(value=True)
         self.voice_enabled = tk.BooleanVar(value=True)
-        self.voice_choice = tk.StringVar(value="Salma (ar-EG)")
+        self.voice_choice = tk.StringVar(value="Female")
         self.camera_idx = tk.StringVar(value="0")
         self.recog_mode = tk.StringVar(value="Static Letters & Numbers")
         self.calib_sign_choice = tk.StringVar(value="31: ا (alif)")

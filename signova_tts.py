@@ -22,8 +22,8 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE_DIR = os.path.join(BASE_DIR, ".tts_cache")
 
 EGYPTIAN_VOICES = {
-    "Salma (ar-EG)": "ar-EG-SalmaNeural",
-    "Shakir (ar-EG)": "ar-EG-ShakirNeural",
+    "Female": "ar-EG-SalmaNeural",
+    "Male": "ar-EG-ShakirNeural",
 }
 
 # All 40 static classes: 30 Arabic letters + 10 digits (0-9)
