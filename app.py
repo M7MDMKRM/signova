@@ -52,6 +52,22 @@ HAND_CONNECTIONS = (
     (13, 17), (17, 18), (18, 19), (19, 20), (0, 17),
 )
 POSE_CONNECTIONS = ((11, 12), (11, 13), (13, 15), (12, 14), (14, 16))
+FACE_CONTOURS = (
+    # Face oval
+    (10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378,
+     400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10),
+    # Left eye & eyebrow
+    (33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246, 33),
+    (70, 63, 105, 66, 107, 55, 65, 52, 53, 46),
+    # Right eye & eyebrow
+    (263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466, 263),
+    (300, 293, 334, 296, 336, 285, 295, 282, 283, 276),
+    # Lips outer
+    (61, 146, 91, 181, 84, 17, 314, 405, 321, 375, 291, 409, 270, 269, 267, 0, 37, 39, 40, 185, 61),
+    # Nose bridge
+    (168, 6, 197, 195, 5, 4),
+)
+FACE_ACCENT_IDX = {i for loop in FACE_CONTOURS for i in loop} | {468, 473}
 
 
 def _spaced(text: str) -> str:
@@ -69,10 +85,29 @@ def draw_landmarks(
     h, w = frame_bgr.shape[:2]
 
     if show_face and raw["face"]:
-        for pt in raw["face"]:
+        face = raw["face"]
+        n_face = len(face)
+        # Clean white contour lines for oval, eyes, brows, lips, nose
+        for loop in FACE_CONTOURS:
+            pts = [
+                (int(face[idx][0] * w), int(face[idx][1] * h))
+                for idx in loop
+                if idx < n_face
+            ]
+            for a, b in zip(pts, pts[1:]):
+                cv2.line(frame_bgr, a, b, (245, 245, 245), 1, cv2.LINE_AA)
+
+        # White mesh dots + red (#C62828) key contour & iris accents
+        for i, pt in enumerate(face):
             x, y = int(pt[0] * w), int(pt[1] * h)
             if 0 <= x < w and 0 <= y < h:
-                cv2.circle(frame_bgr, (x, y), 1, (40, 40, 198), -1, lineType=cv2.LINE_AA)
+                if i in (468, 473):
+                    cv2.circle(frame_bgr, (x, y), 3, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+                    cv2.circle(frame_bgr, (x, y), 2, (40, 40, 198), -1, lineType=cv2.LINE_AA)
+                elif i in FACE_ACCENT_IDX:
+                    cv2.circle(frame_bgr, (x, y), 2, (40, 40, 198), -1, lineType=cv2.LINE_AA)
+                else:
+                    cv2.circle(frame_bgr, (x, y), 1, (255, 255, 255), -1, lineType=cv2.LINE_AA)
 
     if show_pose and raw["pose"]:
         pose = raw["pose"]
